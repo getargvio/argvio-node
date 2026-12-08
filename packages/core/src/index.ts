@@ -18,6 +18,21 @@ export {
   MAX_HEARTBEAT_INTERVAL_MS,
 } from './service.js'
 export type { ServiceOptions } from './service.js'
+export {
+  MetricOperationDuration,
+  AttrOperationName,
+  AttrOperationKind,
+  AttrOperationOutcome,
+  OperationKind,
+  Outcome,
+  outcomeForHttpStatus,
+  isValidOperationName,
+  OPERATION_UNMATCHED,
+  OPERATION_OTHER,
+  MAX_OPERATION_NAMES,
+  MAX_OPERATION_NAME_LENGTH,
+} from './operation.js'
+export { httpHandler, expressMiddleware, fastifyPlugin } from './http.js'
 export type {
   CommandResult,
   CounterOptions,

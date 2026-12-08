@@ -180,6 +180,35 @@ set `ARGVIO_INSTALL_ID` to a UUID that stays the same for the deployment.
 Metrics are exported as deltas, so a process that exports every period never
 has the same count added twice.
 
+### Operations
+
+A long-running process handles many operations: HTTP routes, RPC methods,
+jobs. `recordOperation` aggregates them in the process (a histogram per name,
+kind and outcome, exported periodically), so a call per request is cheap and
+never sends one record per request:
+
+```ts
+client.recordOperation('job.reindex', OperationKind.Job, Outcome.Ok, elapsedMs)
+```
+
+HTTP servers get it for free, with the route template as the name:
+
+```ts
+app.use(expressMiddleware(client)) // Express: req.baseUrl + req.route.path
+await fastify.register(fastifyPlugin(client)) // Fastify: request.routeOptions.url
+http.createServer(httpHandler(client, handler, { route: (req) => matchedTemplate(req) }))
+```
+
+> **Operation names are templates.** They are accepted at every tier, so a
+> name must come from the product's code or router (`GET /users/:id`), never a
+> concrete path or query string. Names failing the server's pattern are
+> dropped; past 200 distinct names in a process, new ones are recorded as
+> `other`. Requests that match no route are recorded as `unmatched`.
+
+The outcome is `ok`, `client_error` (4xx), `server_error` (5xx) or `canceled`
+(the client went away). At `Tier.Basic`+ each data point carries the install
+ID, so the server can count the installs using each operation.
+
 ## Config customization and auth state
 
 Two facts only your CLI knows can be reported on the session start event, at
