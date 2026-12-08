@@ -140,6 +140,46 @@ keys and values must match
 dropped, not scrubbed. A counter increment `n` must be a positive integer,
 and a duration `ms` a finite number greater than zero.
 
+## Long-running commands (service mode)
+
+A command that runs for hours or days (`serve`, a daemon, a watcher) is
+reported as a **service run** instead of a command. A command span sent at
+exit would show nothing while it runs, nothing if it is killed, and skew
+command latency.
+
+```ts
+const service = client.startService('mycli serve', { heartbeatIntervalMs: 15 * 60_000 })
+try {
+  await server.listen({ signal })
+  await service.stop(StopReason.Shutdown, 0)
+} catch (err) {
+  await service.stop(stopReasonFor(err), 1) // an AbortError is a graceful shutdown
+  throw err
+}
+```
+
+With commander or yargs, pass `services: ['serve']` to `instrumentCommander` /
+`instrumentYargs` and the integration does this for you.
+
+| Event                   | When                                          | Carries                                                                                                                                                   |
+| ----------------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cli.service.started`   | once                                          | command, heartbeat interval, deployment kind (`kubernetes`, `container`, `systemd`, `launchd`, `unmanaged`; see `detectDeployment`, or pass `deployment`) |
+| `cli.service.heartbeat` | every interval (default 15 min, 1 min to 1 h) | uptime; at `Tier.Basic`+ current and peak resident memory and CPU time                                                                                    |
+| `cli.service.stopped`   | on `stop()`                                   | uptime, stop reason, exit code; at `Tier.Basic`+ peak memory and CPU time                                                                                 |
+
+Each lifecycle event is flushed when sent. The heartbeat timer is `unref`'d,
+so it never keeps the process alive. A process killed before `stop()` stops
+sending heartbeats, and the server counts it as lost after three intervals.
+
+At each heartbeat the client calls its `consentProvider` again: a lower tier
+applies to every record from then on, a higher one takes a restart.
+
+In containers, whose file system (and stored install ID) is lost on restart,
+set `ARGVIO_INSTALL_ID` to a UUID that stays the same for the deployment.
+
+Metrics are exported as deltas, so a process that exports every period never
+has the same count added twice.
+
 ## Config customization and auth state
 
 Two facts only your CLI knows can be reported on the session start event, at

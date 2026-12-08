@@ -7,7 +7,10 @@ import { MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk
 import { NodeTracerProvider, BatchSpanProcessor } from '@opentelemetry/sdk-trace-node'
 
 import type { ClientOptions } from './options.js'
-import { resolveConfig } from './options.js'
+import { DEFAULT_EXPORT_TIMEOUT_MS, resolveConfig } from './options.js'
+import type { ConsentProvider } from './consent.js'
+import { Service } from './service.js'
+import type { ServiceHost, ServiceOptions } from './service.js'
 import { buildExporters } from './otlp.js'
 import { buildResource } from './resource.js'
 import { isDoNotTrackRequested } from './consentEnv.js'
@@ -278,6 +281,9 @@ interface ClientParams {
   tier: Tier
   queueSize: number
   shutdownTimeoutMs: number
+  exportTimeoutMs?: number
+  consentProvider?: ConsentProvider | undefined
+  defaultTier?: Tier
   tracerProvider?: NodeTracerProvider
   meterProvider?: MeterProvider
   loggerProvider?: LoggerProvider
@@ -299,7 +305,19 @@ interface ClientParams {
  * Construct via {@link createClient}, never directly.
  */
 export class Client {
-  readonly tier: Tier
+  /**
+   * The consent tier in force: the one resolved for this process, or a
+   * lower one a long-running command re-read since (see
+   * {@link Client.startService}). It never goes up.
+   */
+  get tier(): Tier {
+    return this.currentTier
+  }
+  private currentTier: Tier
+  private readonly consentProvider: ConsentProvider | undefined
+  private readonly defaultTier: Tier
+  private readonly exportTimeoutMs: number
+  private activeService: Service | undefined
   readonly disabled: boolean
   /** Set if construction encountered a problem; the Client still degrades to a safe disabled no-op. */
   readonly initError: Error | null
@@ -336,7 +354,10 @@ export class Client {
   constructor(params: ClientParams) {
     this.disabled = params.disabled
     this.initError = params.initError
-    this.tier = params.tier
+    this.currentTier = params.tier
+    this.consentProvider = params.consentProvider
+    this.defaultTier = params.defaultTier ?? Tier.Anonymous
+    this.exportTimeoutMs = params.exportTimeoutMs ?? DEFAULT_EXPORT_TIMEOUT_MS
     this.shutdownTimeoutMs = params.shutdownTimeoutMs
     this.queue = new JobQueue(params.queueSize, this.counters)
     this.tracerProvider = params.tracerProvider
@@ -957,6 +978,91 @@ export class Client {
   }
 
   /**
+   * Begins a service run for a long-running command (`serve`, a daemon, a
+   * watcher): the counterpart, for a process that runs for hours or days,
+   * of the `recordCommand` a short command gets when it ends.
+   * `commandPath` is the full command path, as for
+   * `recordCommandInvocation`.
+   *
+   * It records the session start (if not done yet), sends
+   * `cli.service.started` with the heartbeat interval and the deployment
+   * kind, and from then on a `cli.service.heartbeat` every interval with
+   * the uptime and, at `Tier.Basic`+, the process's current and peak
+   * resident memory and CPU time. Each lifecycle event is flushed when
+   * sent. Call {@link Service.stop} when the command ends; a process killed
+   * before that stops sending heartbeats, which the server counts as lost.
+   *
+   * Don't call `recordCommand` for the same command (the integrations
+   * don't): a service run is not a command invocation, and its duration
+   * would skew command latency.
+   *
+   * At each heartbeat the Client calls its `consentProvider` again. If the
+   * user lowered their tier, the lower tier applies from then on to every
+   * record the Client sends; a higher one takes a restart.
+   *
+   * On a disabled Client it returns a Service that does nothing.
+   */
+  startService(commandPath: string, options: ServiceOptions = {}): Service {
+    let svc: Service | undefined
+    safeRun(() => {
+      if (this.enabled()) this.recordSessionStart()
+      svc = new Service(
+        this.enabled() ? this.serviceHost() : undefined,
+        commandPath,
+        options,
+        readProcessResourceUsage,
+      )
+    }, this.counters)
+    svc ??= new Service(undefined, commandPath, options, readProcessResourceUsage)
+    this.activeService = svc
+    return svc
+  }
+
+  /** The Service most recently started with {@link Client.startService}, if any. */
+  get service(): Service | undefined {
+    return this.activeService
+  }
+
+  private serviceHost(): ServiceHost {
+    return {
+      exportTimeoutMs: this.exportTimeoutMs,
+      enabled: () => this.enabled(),
+      allowsBasic: () => tierAllows(this.tier, Tier.Basic),
+      commandName: (path) => this.name(path),
+      emit: (event, attributes) => {
+        const sessionId = this.ensureSessionId()
+        this.queue.push(() => {
+          this.emitEventNow(event, SeverityNumber.INFO, {
+            ...attributes,
+            ...this.identityAttrs(sessionId),
+          })
+        })
+      },
+      recheckConsent: () => {
+        this.recheckConsent()
+      },
+      flush: (timeoutMs) => this.flush(timeoutMs),
+    }
+  }
+
+  /**
+   * Re-reads the consent provider, if there is one, and lowers the tier in
+   * force when the user lowered theirs. A higher tier is ignored until the
+   * process restarts, so one process never sends more than it started with.
+   */
+  private recheckConsent(): void {
+    if (!this.consentProvider) return
+    let next: Tier
+    try {
+      const t = this.consentProvider.resolve()
+      next = isValidTier(t) ? t : this.defaultTier
+    } catch {
+      next = this.defaultTier
+    }
+    if (next < this.currentTier) this.currentTier = next
+  }
+
+  /**
    * Blocks until all telemetry queued so far has been handed to the
    * exporters and an export attempt has completed, or `timeoutMs`
    * elapses, whichever comes first. Safe to call on a disabled Client
@@ -1131,8 +1237,11 @@ function buildClient(
       disabled: false,
       initError: null,
       tier,
+      consentProvider: cfg.consentProvider,
+      defaultTier: cfg.defaultTier,
       queueSize: cfg.queueSize,
       shutdownTimeoutMs: cfg.shutdownTimeoutMs,
+      exportTimeoutMs: cfg.exportTimeoutMs,
       tracerProvider,
       meterProvider,
       loggerProvider,
