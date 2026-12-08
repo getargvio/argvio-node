@@ -180,6 +180,30 @@ set `ARGVIO_INSTALL_ID` to a UUID that stays the same for the deployment.
 Metrics are exported as deltas, so a process that exports every period never
 has the same count added twice.
 
+### Settings and gauges
+
+Send a snapshot of the service's settings when it starts, and again after a
+configuration reload, and sample readings at every heartbeat:
+
+```ts
+const service = client.startService('mycli serve', {
+  settings: { storage: 'postgres', tls: 'on' },
+  gauges: { 'conns.open': { read: () => pool.size } },
+})
+// after a reload:
+service.reportSettings({ storage: 'sqlite', tls: 'off' })
+```
+
+> **Settings are sent at every tier.** Keys and values must be fixed
+> identifiers from code (`^[a-z0-9][a-z0-9._-]*$`, 64 characters): a backend
+> name, `on`/`off`, a mode. Never a path, host, URL, port, user-typed size or
+> secret. Invalid entries are dropped, and only the first 32 settings by key
+> are sent.
+
+A gauge's reading is recorded as a `cli.value` data point at every heartbeat
+(units `'1'`, `'By'` or `'%'`), so the server reports its distribution over
+the service's life. Negative, non-finite or throwing readings are skipped.
+
 ### Operations
 
 A long-running process handles many operations: HTTP routes, RPC methods,

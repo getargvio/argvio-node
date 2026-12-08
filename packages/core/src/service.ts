@@ -16,6 +16,37 @@ export const AttrDeploymentKind = 'cli.deployment.kind'
 /** `Tier.Basic`+: the current resident set size, in bytes, on heartbeats. */
 export const AttrRssBytes = 'cli.process.rss_bytes'
 
+/** The settings snapshot of a long-running command, and the prefix of each setting: `cli.setting.storage`. */
+export const EventServiceConfig = 'cli.service.config'
+export const AttrSettingPrefix = 'cli.setting.'
+/** How many settings one snapshot carries; the server keeps no more. */
+export const MAX_SETTINGS = 32
+
+const IDENTIFIER = /^[a-z0-9][a-z0-9._-]*$/
+
+function validIdentifier(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= 64 && IDENTIFIER.test(v)
+}
+
+/** `cli.setting.*` attributes for `settings`: valid entries only, the first {@link MAX_SETTINGS} by key. */
+function settingAttrs(settings: Readonly<Record<string, string>>): Attributes {
+  const keys = Object.keys(settings)
+    .filter((k) => validIdentifier(k) && validIdentifier(settings[k]))
+    .sort()
+    .slice(0, MAX_SETTINGS)
+  const attrs: Attributes = {}
+  for (const k of keys) attrs[AttrSettingPrefix + k] = settings[k] as string
+  return attrs
+}
+
+/** A reading sampled at every heartbeat; see {@link ServiceOptions.gauges}. */
+export interface Gauge {
+  /** Returns the current reading; a negative, non-finite or throwing one is skipped. */
+  read: () => number
+  /** What it counts: `'1'` (default), `'By'` or `'%'`. */
+  unit?: string
+}
+
 /** Why a long-running command ended: the server's `cli.service.stop_reason` enum. */
 export const StopReason = {
   /** A graceful stop: a signal, an API call, the end of the work it was started for. */
@@ -123,6 +154,18 @@ export interface ServiceOptions {
   heartbeatIntervalMs?: number
   /** Reported instead of what {@link detectDeployment} finds (an invalid value is ignored). */
   deployment?: DeploymentKind
+  /**
+   * The service's settings, sent as its configuration snapshot right after
+   * it starts. See {@link Service.reportSettings} for the rules.
+   */
+  settings?: Readonly<Record<string, string>>
+  /**
+   * Readings sampled at every heartbeat and recorded as `cli.value` data
+   * points under their name (`{ 'conns.open': { read: () => pool.size } }`),
+   * so the server reports their distribution over the service's life.
+   * Names follow the `client.value` rules: fixed identifiers from code.
+   */
+  gauges?: Readonly<Record<string, Gauge>>
 }
 
 /** @internal the hooks a Service needs from its Client. */
@@ -135,6 +178,8 @@ export interface ServiceHost {
   emit(event: string, attributes: Attributes): void
   recheckConsent(): void
   flush(timeoutMs: number): Promise<void>
+  /** Returns a recorder for one gauge, a `cli.value` handle. */
+  gauge(name: string, unit: string | undefined): (v: number) => void
 }
 
 /** @internal test hook: lets a test run heartbeats in milliseconds. */
@@ -178,6 +223,7 @@ export class Service {
   private readonly intervalMs: number
   private timer: ReturnType<typeof setInterval> | undefined
   private stopped = false
+  private readonly gauges: { read: () => number; record: (v: number) => void }[] = []
 
   /** @internal use `Client.startService` */
   constructor(
@@ -197,7 +243,15 @@ export class Service {
         ? options.deployment
         : detectDeployment()
     host.emit(EventServiceStarted, { ...this.baseAttrs(), [AttrDeploymentKind]: deployment })
-    void this.flush()
+    for (const [name, g] of Object.entries(options.gauges ?? {})) {
+      if (typeof g?.read === 'function')
+        this.gauges.push({ read: g.read, record: host.gauge(name, g.unit) })
+    }
+    if (options.settings) {
+      this.reportSettings(options.settings) // flushes the start event too
+    } else {
+      void this.flush()
+    }
     this.timer = setInterval(() => {
       this.heartbeat()
     }, this.intervalMs)
@@ -220,12 +274,49 @@ export class Service {
       const host = this.host
       if (this.stopped || !host?.enabled()) return
       host.recheckConsent()
+      this.sampleGauges()
       const attrs: Attributes = { ...this.baseAttrs(), [AttrServiceUptimeMs]: this.uptimeMs }
       if (host.allowsBasic()) Object.assign(attrs, usageAttrs(true, this.readUsage))
       host.emit(EventServiceHeartbeat, attrs)
       void this.flush()
     } catch {
       // telemetry never throws into the host process
+    }
+  }
+
+  /**
+   * Sends a snapshot of the service's settings as `cli.service.config`, for
+   * example after a configuration reload (pass the first one as
+   * `settings` to `startService`). The server keeps the latest snapshot of
+   * each run and reports how many runs use each value.
+   *
+   * **Keys and values are sent as-is, at every tier.** Each entry becomes
+   * `cli.setting.<key>`; both must be fixed identifiers chosen in code,
+   * matching `^[a-z0-9][a-z0-9._-]*$` (64 characters at most): a backend name
+   * (`postgres`), `on`/`off`, a mode. Never a path, a host, a URL, a port, a
+   * size the user typed or a secret, even reduced to that format. Invalid
+   * entries are dropped, and past 32 settings, in key order, the rest are.
+   * Never throws.
+   */
+  reportSettings(settings: Readonly<Record<string, string>>): void {
+    try {
+      const host = this.host
+      if (this.stopped || !host?.enabled() || !settings) return
+      host.emit(EventServiceConfig, { [AttrCommandName]: this.command, ...settingAttrs(settings) })
+      void this.flush()
+    } catch {
+      // telemetry never throws into the host process
+    }
+  }
+
+  private sampleGauges(): void {
+    for (const g of this.gauges) {
+      try {
+        const v = g.read()
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) g.record(v)
+      } catch {
+        // a broken gauge is skipped
+      }
     }
   }
 
