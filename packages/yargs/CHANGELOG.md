@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/getargvio/argvio-node/compare/yargs-v0.5.1...yargs-v0.6.0) (2026-12-11)
+
+
+### Features
+
+* service mode for long-running commands ([2205092](https://github.com/getargvio/argvio-node/commit/22050920354180292f130a92572f7454f97f4b1d))
+* service mode for long-running commands ([b5db639](https://github.com/getargvio/argvio-node/commit/b5db639393e39cd2e5082e4a1010a0c1306d3c06))
+
 ## [0.5.1](https://github.com/getargvio/argvio-node/compare/yargs-v0.5.0...yargs-v0.5.1) (2026-11-14)
 
 
