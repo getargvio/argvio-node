@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.9.0](https://github.com/getargvio/argvio-node/compare/argvio-v0.8.1...argvio-v0.9.0) (2026-12-11)
+
+
+### Features
+
+* **core:** record operations handled by long-running processes ([8602ed4](https://github.com/getargvio/argvio-node/commit/8602ed4e0565d39d99cc127348a5ae8b1232df33))
+* **core:** record operations handled by long-running processes ([b3cf50f](https://github.com/getargvio/argvio-node/commit/b3cf50f2a4b12de18852806a863c31e3fb4e38fe))
+* **core:** service configuration snapshot and sampled gauges ([29e17fe](https://github.com/getargvio/argvio-node/commit/29e17fed4695bc1b2e9326030193b8d37256795a))
+* **core:** service configuration snapshot and sampled gauges ([abba9e1](https://github.com/getargvio/argvio-node/commit/abba9e1b30dd140a957e204b64d918e3224b9a92))
+* service mode for long-running commands ([2205092](https://github.com/getargvio/argvio-node/commit/22050920354180292f130a92572f7454f97f4b1d))
+* service mode for long-running commands ([b5db639](https://github.com/getargvio/argvio-node/commit/b5db639393e39cd2e5082e4a1010a0c1306d3c06))
+
 ## [0.8.1](https://github.com/getargvio/argvio-node/compare/argvio-v0.8.0...argvio-v0.8.1) (2026-11-14)
 
 
