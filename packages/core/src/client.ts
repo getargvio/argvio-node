@@ -10,6 +10,17 @@ import type { ClientOptions } from './options.js'
 import { DEFAULT_EXPORT_TIMEOUT_MS, resolveConfig } from './options.js'
 import type { ConsentProvider } from './consent.js'
 import { Service } from './service.js'
+import {
+  AttrOperationKind,
+  AttrOperationName,
+  AttrOperationOutcome,
+  MetricOperationDuration,
+  OperationNames,
+  isValidOperationName,
+  operationKind,
+  operationOutcome,
+} from './operation.js'
+import type { OperationKind, Outcome } from './operation.js'
 import type { ServiceHost, ServiceOptions } from './service.js'
 import { buildExporters } from './otlp.js'
 import { buildResource } from './resource.js'
@@ -294,6 +305,7 @@ interface ClientParams {
   productCounter?: Counter
   measureHist?: Histogram
   valueHist?: Histogram
+  operationHist?: Histogram
 }
 
 /**
@@ -349,6 +361,9 @@ export class Client {
   private readonly productCounter: Counter | undefined
   private readonly measureHist: Histogram | undefined
   private readonly valueHist: Histogram | undefined
+  private readonly operationHist: Histogram | undefined
+  private readonly operationNames = new OperationNames()
+  private lastCommandName: string | undefined
 
   /** @internal use {@link createClient} */
   constructor(params: ClientParams) {
@@ -370,6 +385,7 @@ export class Client {
     this.productCounter = params.productCounter
     this.measureHist = params.measureHist
     this.valueHist = params.valueHist
+    this.operationHist = params.operationHist
     this.cliName = params.cliName ?? ''
     this.installIdPath = params.installIdPath
     this.installMethod = params.installMethod
@@ -978,6 +994,44 @@ export class Client {
   }
 
   /**
+   * Records one operation a long-running process handled: an HTTP route, an
+   * RPC method, a job. Calls are aggregated per name, kind, outcome and
+   * command into a histogram of their durations (the `cli.measure` bucket
+   * bounds, in milliseconds), exported periodically, so a call per request
+   * is cheap and never produces one record per request. `httpHandler`,
+   * `expressMiddleware` and `fastifyPlugin` call it for you.
+   *
+   * **Names are templates**: `"GET /users/{id}"`, `"/pkg.Service/Method"`,
+   * `"job.reindex"` — never a concrete path or query string. Operations are
+   * accepted at the anonymous tier. The SDK drops a call whose name doesn't
+   * match `^[A-Za-z0-9/][A-Za-z0-9 ._/{}:*-]*$` or is longer than 128
+   * characters, and once the Client has recorded 200 distinct names it
+   * records new ones as `other`. An invalid kind is sent as `other`, an
+   * invalid outcome as `server_error`; a negative or non-finite duration
+   * counts as 0. At `Tier.Basic`+ the data point carries the install ID, so
+   * the server can count the installs using each operation.
+   *
+   * Never throws, and does nothing on a disabled Client.
+   */
+  recordOperation(name: string, kind: OperationKind, outcome: Outcome, durationMs: number): void {
+    safeRun(() => {
+      if (!this.gate(Tier.Anonymous) || !isValidOperationName(name)) return
+      const ms =
+        typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0
+          ? durationMs
+          : 0
+      const attrs: Attributes = {
+        ...this.tierAttr(),
+        [AttrOperationName]: this.operationNames.admit(name),
+        [AttrOperationKind]: operationKind(kind),
+        [AttrOperationOutcome]: operationOutcome(outcome),
+      }
+      if (this.lastCommandName !== undefined) attrs[AttrCommandName] = this.lastCommandName
+      this.operationHist?.record(ms, { ...attrs, ...this.metricInstallAttrs() })
+    }, this.counters)
+  }
+
+  /**
    * Begins a service run for a long-running command (`serve`, a daemon, a
    * watcher): the counterpart, for a process that runs for hours or days,
    * of the `recordCommand` a short command gets when it ends.
@@ -1012,6 +1066,7 @@ export class Client {
         options,
         readProcessResourceUsage,
       )
+      this.lastCommandName = this.name(commandPath)
     }, this.counters)
     svc ??= new Service(undefined, commandPath, options, readProcessResourceUsage)
     this.activeService = svc
@@ -1265,6 +1320,11 @@ function buildClient(
       measureHist: meter.createHistogram(MetricMeasure, {
         unit: 'ms',
         description: 'Vendor-defined timings, by fixed name and optional label.',
+        advice: { explicitBucketBoundaries: [...MEASURE_BUCKET_BOUNDARIES_MS] },
+      }),
+      operationHist: meter.createHistogram(MetricOperationDuration, {
+        unit: 'ms',
+        description: 'Operations a long-running process handled.',
         advice: { explicitBucketBoundaries: [...MEASURE_BUCKET_BOUNDARIES_MS] },
       }),
       valueHist: meter.createHistogram(MetricValue, {
