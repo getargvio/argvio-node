@@ -1097,6 +1097,12 @@ export class Client {
         this.recheckConsent()
       },
       flush: (timeoutMs) => this.flush(timeoutMs),
+      gauge: (name, unit) => {
+        const handle = this.value(name, unit === undefined ? {} : { unit })
+        return (v) => {
+          handle.record(v)
+        }
+      },
     }
   }
 

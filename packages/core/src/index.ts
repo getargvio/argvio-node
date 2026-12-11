@@ -13,11 +13,14 @@ export {
   AttrServiceStopReason,
   AttrDeploymentKind,
   AttrRssBytes,
+  EventServiceConfig,
+  AttrSettingPrefix,
+  MAX_SETTINGS,
   DEFAULT_HEARTBEAT_INTERVAL_MS,
   MIN_HEARTBEAT_INTERVAL_MS,
   MAX_HEARTBEAT_INTERVAL_MS,
 } from './service.js'
-export type { ServiceOptions } from './service.js'
+export type { ServiceOptions, Gauge } from './service.js'
 export {
   MetricOperationDuration,
   AttrOperationName,

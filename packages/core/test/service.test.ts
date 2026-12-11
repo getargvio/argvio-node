@@ -20,6 +20,9 @@ import {
   EventServiceHeartbeat,
   EventServiceStarted,
   EventServiceStopped,
+  EventServiceConfig,
+  AttrSettingPrefix,
+  MAX_SETTINGS,
   EventSessionStarted,
   StopReason,
   Tier,
@@ -227,4 +230,80 @@ describe('metric temporality', () => {
       await exporters.metric.shutdown()
     },
   )
+})
+
+describe('settings and gauges', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    serviceTiming.minIntervalMs = 10
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    serviceTiming.minIntervalMs = 60_000
+  })
+
+  it('sends a settings snapshot at start and on reportSettings', async () => {
+    const { client, events } = capturingClient(Tier.Basic)
+    const svc = client.startService('testcli serve', {
+      settings: { storage: 'postgres', tls: 'on', url: 'https://db:5432', 'Bad Key': 'on' },
+    })
+    await tick()
+    const first = events(EventServiceConfig)[0]?.attributes ?? {}
+    expect(first[`${AttrSettingPrefix}storage`]).toBe('postgres')
+    expect(first[`${AttrSettingPrefix}tls`]).toBe('on')
+    expect(Object.keys(first).filter((k) => k.startsWith(AttrSettingPrefix))).toHaveLength(2)
+    expect(first[AttrSessionId]).toBeTruthy()
+    expect(first).not.toHaveProperty(AttrServiceHeartbeatInterval)
+
+    const many: Record<string, string> = {}
+    for (let i = 0; i < MAX_SETTINGS + 5; i++) many[`k${String(i).padStart(2, '0')}`] = 'on'
+    svc.reportSettings(many)
+    await tick()
+    const second = events(EventServiceConfig)[1]?.attributes ?? {}
+    expect(Object.keys(second).filter((k) => k.startsWith(AttrSettingPrefix))).toHaveLength(
+      MAX_SETTINGS,
+    )
+    expect(second).not.toHaveProperty(`${AttrSettingPrefix}k${MAX_SETTINGS}`)
+    await svc.stop()
+    svc.reportSettings({ storage: 'sqlite' })
+    await tick()
+    expect(events(EventServiceConfig)).toHaveLength(2)
+  })
+
+  it('samples gauges at each heartbeat as values', async () => {
+    const values: { v: number; attributes: Attributes }[] = []
+    const { client } = capturingClient(Tier.Anonymous, {
+      valueHist: { record: (v: number, attributes: Attributes) => values.push({ v, attributes }) },
+    })
+    let open = 3
+    const svc = client.startService('testcli serve', {
+      heartbeatIntervalMs: 10,
+      gauges: {
+        'conns.open': { read: () => open },
+        'queue.bytes': { read: () => 2048, unit: 'By' },
+        broken: {
+          read: () => {
+            throw new Error('no')
+          },
+        },
+        nan: { read: () => Number.NaN },
+      },
+    })
+    vi.advanceTimersByTime(10)
+    open = 5
+    vi.advanceTimersByTime(10)
+    await svc.stop()
+    const conns = values
+      .filter((r) => r.attributes['cli.value.name'] === 'conns.open')
+      .map((r) => r.v)
+    expect(conns).toEqual([3, 5])
+    expect(
+      values.find((r) => r.attributes['cli.value.name'] === 'queue.bytes')?.attributes[
+        'cli.value.unit'
+      ],
+    ).toBe('By')
+    expect(
+      values.some((r) => ['broken', 'nan'].includes(String(r.attributes['cli.value.name']))),
+    ).toBe(false)
+  })
 })
