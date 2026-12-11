@@ -1,7 +1,13 @@
 import type { Argv, Arguments } from 'yargs'
 
-import type { Client, ClientOptions } from '@getargvio/argvio'
-import { createClient, ErrorCategory, nearestCommand } from '@getargvio/argvio'
+import type { Client, ClientOptions, Service, ServiceOptions } from '@getargvio/argvio'
+import {
+  createClient,
+  ErrorCategory,
+  nearestCommand,
+  StopReason,
+  stopReasonFor,
+} from '@getargvio/argvio'
 import type { CommandCandidate } from '@getargvio/argvio'
 import type { ErrorCategory as ErrorCategoryType, ErrorClassification } from '@getargvio/argvio'
 
@@ -38,6 +44,18 @@ export interface YargsHookOptions {
   onFail?: (msg: string, err: Error | undefined, yargsInstance: Argv) => void
   /** Flag tokens treated as a help request for the best-effort help capture. Defaults to `['--help', '-h']`. */
   helpFlags?: readonly string[]
+  /**
+   * Long-running commands (`serve`, a daemon, a watcher), by their command
+   * path: `['serve']`, `['db watch']`. Their runs are reported as service
+   * runs (`client.startService`) instead of commands: the run starts in a
+   * middleware right before the handler and stops when `parseAsync`
+   * settles, as `shutdown` on success or an abort (`AbortError`), `error`
+   * otherwise. No command span is recorded for them, and an error only for
+   * a real failure.
+   */
+  services?: readonly string[]
+  /** Options for every service run started for `services`. */
+  serviceOptions?: ServiceOptions
 }
 
 function extractFlagNames(rawArgs: readonly string[]): string[] {
@@ -200,6 +218,15 @@ export function instrumentYargs(
   let lastCommandPath = ''
   let rawArgs: readonly string[] = []
   let unknownCommandReported = false
+  const services = new Set(
+    (options.services ?? []).map((p) =>
+      p
+        .split(/[\s.]+/)
+        .filter(Boolean)
+        .join('.'),
+    ),
+  )
+  let service: Service | undefined
 
   const resolvedCommands = (): readonly string[] => {
     try {
@@ -244,6 +271,16 @@ export function instrumentYargs(
     }, true)
   }
 
+  if (services.size > 0) {
+    yargsInstance.middleware((argv) => {
+      if (service || failsAsUnknownCommand(yargsInstance, argv)) return
+      const resolved = resolvedCommands()
+      if (services.has(resolved.join('.'))) {
+        service = client.startService(commandPathFrom(argv, resolved), options.serviceOptions)
+      }
+    }, true)
+  }
+
   // yargs only ever routes a failure through `.fail()` for validation
   // errors and *rejected* async handlers — a handler that throws
   // synchronously bypasses `.fail()` entirely and propagates straight
@@ -273,6 +310,7 @@ export function instrumentYargs(
       const maybeArgs = args[0]
       rawArgs = Array.isArray(maybeArgs) ? maybeArgs.map(String) : process.argv.slice(2)
       unknownCommandReported = false
+      service = undefined
       client.recordSessionStart()
 
       const helpRequested = helpFlags.some((flag) => rawArgs.includes(flag))
@@ -305,12 +343,23 @@ export function instrumentYargs(
         resultPromise = Promise.reject(err)
       }
       return resultPromise
-        .then((result: unknown) => {
-          recordCommand(0)
+        .then(async (result: unknown) => {
+          if (service) {
+            await service.stop(StopReason.Shutdown, 0)
+          } else {
+            recordCommand(0)
+          }
           return result
         })
-        .catch((err: unknown) => {
-          recordCommand(1)
+        .catch(async (err: unknown) => {
+          if (service) {
+            const reason = stopReasonFor(err)
+            await service.stop(reason, 1)
+            // An aborted service stopped as asked; only a real failure is an error.
+            if (reason !== StopReason.Error) throw err
+          } else {
+            recordCommand(1)
+          }
           if (unknownCommandReported) throw err
           const classified = classify(err instanceof Error ? err : new Error(String(err)))
           const { category, reason } =

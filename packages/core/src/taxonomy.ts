@@ -314,13 +314,27 @@ export function newSessionId(): string {
 const INSTALL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /**
- * Returns the install ID stored at `path`, generating and persisting a new
- * random one on first use. Returns `''` whenever the ID can't be
+ * Names the environment variable that sets the install ID instead of the
+ * stored one: a UUID. Meant for long-running processes in containers, whose
+ * file system (and so the stored ID) is lost on every restart, which would
+ * count each restart as a new install. Give each deployment one stable
+ * value, never a host name or anything identifying a person. An invalid
+ * value is ignored, and so is the variable when install IDs are turned off.
+ */
+export const INSTALL_ID_ENV_VAR = 'ARGVIO_INSTALL_ID'
+
+/**
+ * Returns `''` when install IDs are off (no `path`), else the install ID
+ * from {@link INSTALL_ID_ENV_VAR} when it holds a valid one, else the one
+ * stored at `path`, generating and persisting a new random one on first
+ * use. Returns `''` whenever the ID can't be
  * persisted: an ID that changes on every run would count every invocation
  * as a new install, which is worse than no ID at all.
  */
 export function loadOrCreateInstallId(path: string | undefined): string {
   if (!path) return ''
+  const fromEnv = (process.env[INSTALL_ID_ENV_VAR] ?? '').trim().toLowerCase()
+  if (INSTALL_ID_PATTERN.test(fromEnv)) return fromEnv
   try {
     const existing = readFileSync(path, 'utf8').trim()
     if (INSTALL_ID_PATTERN.test(existing)) return existing

@@ -224,3 +224,28 @@ main()
 `deploy`'s `--dry-run` flag, if set, is captured by name only
 (`recordCommandInvocation`'s flag list will include `"dry-run"`) —
 never its value.
+
+## Long-running commands
+
+List the commands that run until stopped (`serve`, a daemon, a watcher) in
+`services`, by their path below the program (`'serve'`, `'db watch'`):
+
+```ts
+instrumentYargs(program, client, {
+  services: ['serve'],
+  serviceOptions: { heartbeatIntervalMs: 5 * 60_000 },
+})
+```
+
+Such a command is reported as a service run (`client.startService`) instead
+of a command: the run starts right before it runs and stops when
+`parseAsync` settles.
+
+| The command                                                                                             | Stop reason | Error recorded           |
+| ------------------------------------------------------------------------------------------------------- | ----------- | ------------------------ |
+| resolves                                                                                                | `shutdown`  | no                       |
+| rejects with an `AbortError` (how a server usually ends on SIGTERM when it listens on an `AbortSignal`) | `shutdown`  | no                       |
+| rejects with another error                                                                              | `error`     | yes, classified as usual |
+
+No command span or completed event is sent for it; the invocation event
+still is. The run is available as `client.service` while it lasts.

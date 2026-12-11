@@ -1,8 +1,14 @@
 import { CommanderError } from 'commander'
 import type { Command } from 'commander'
 
-import type { Client, ClientOptions } from '@getargvio/argvio'
-import { createClient, ErrorCategory, nearestCommand } from '@getargvio/argvio'
+import type { Client, ClientOptions, Service, ServiceOptions } from '@getargvio/argvio'
+import {
+  createClient,
+  ErrorCategory,
+  nearestCommand,
+  StopReason,
+  stopReasonFor,
+} from '@getargvio/argvio'
 import type { CommandCandidate } from '@getargvio/argvio'
 import type { ErrorCategory as ErrorCategoryType, ErrorClassification } from '@getargvio/argvio'
 
@@ -21,6 +27,33 @@ export interface CommanderHookOptions {
   captureHelp?: boolean
   /** Skip the `preAction` hook-based command-invocation capture. */
   captureInvocation?: boolean
+  /**
+   * Long-running commands (`serve`, a daemon, a watcher), by their path
+   * below the program: `['serve']`, `['db watch']`. Their runs are reported
+   * as service runs (`client.startService`) instead of commands: the run
+   * starts right before the action and stops when `parseAsync` settles,
+   * as `shutdown` on success or an abort (`AbortError`), `error`
+   * otherwise. No command span is recorded for them, and an error only
+   * for a real failure.
+   */
+  services?: readonly string[]
+  /** Options for every service run started for `services`. */
+  serviceOptions?: ServiceOptions
+}
+
+/** `"serve"`, `"db watch"` and `"db.watch"` all name the same command. */
+function serviceKey(path: string): string {
+  return path
+    .split(/[\s.]+/)
+    .filter(Boolean)
+    .join('.')
+}
+
+/** Whether `path` (with the program's name first) is one of `services`. */
+function isServicePath(path: string, services: ReadonlySet<string>): boolean {
+  if (services.size === 0) return false
+  const words = path.split(/\s+/).filter(Boolean).slice(1)
+  return services.has(words.join('.'))
 }
 
 /** Names of options the user explicitly passed on the command line — never their values. */
@@ -169,6 +202,20 @@ export function instrumentCommander(
 
   let lastCommandPath = program.name()
   let lastFlagNames: string[] = []
+  const services = new Set((options.services ?? []).map(serviceKey).filter(Boolean))
+  // The preAction hook sets it while parseAsync is awaited, which
+  // control-flow narrowing can't see: read it through startedService().
+  let service: Service | undefined
+  const startedService = (): Service | undefined => service
+
+  if (services.size > 0) {
+    program.hook('preAction', (_thisCommand, actionCommand) => {
+      const path = commandPath(actionCommand)
+      if (isServicePath(path, services)) {
+        service = client.startService(path, options.serviceOptions)
+      }
+    })
+  }
 
   if (captureInvocation) {
     program.hook('preAction', (_thisCommand, actionCommand) => {
@@ -190,6 +237,7 @@ export function instrumentCommander(
   program.parseAsync = (async (...args: Parameters<Command['parseAsync']>) => {
     const start = Date.now()
     client.recordSessionStart()
+    service = undefined
     const recordCommand = (exitCode: number): void => {
       client.recordCommand({
         path: lastCommandPath,
@@ -201,9 +249,28 @@ export function instrumentCommander(
     }
     try {
       const result = await originalParseAsync(...args)
-      recordCommand(0)
+      const started = startedService()
+      if (started) {
+        await started.stop(StopReason.Shutdown, 0)
+      } else {
+        recordCommand(0)
+      }
       return result
     } catch (err) {
+      const started = startedService()
+      if (started) {
+        const reason = stopReasonFor(err)
+        await started.stop(reason, 1)
+        // An aborted service stopped as asked; only a real failure is an error.
+        if (reason === StopReason.Error) {
+          const error = err instanceof Error ? err : new Error(String(err))
+          const classified = classify(error)
+          const { category, reason: why } =
+            typeof classified === 'string' ? { category: classified } : classified
+          client.recordError(lastCommandPath, category, why)
+        }
+        throw err
+      }
       // --help/--version aren't command runs, same as in the cobra integration.
       if (err instanceof CommanderError && err.code === UNKNOWN_COMMAND_CODE) {
         // A failed lookup is an attempt, not an invocation or an error.

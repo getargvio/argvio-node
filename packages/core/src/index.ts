@@ -1,4 +1,23 @@
 export { Client, OptInScope, createClient } from './client.js'
+export {
+  Service,
+  StopReason,
+  DeploymentKind,
+  stopReasonFor,
+  detectDeployment,
+  EventServiceStarted,
+  EventServiceHeartbeat,
+  EventServiceStopped,
+  AttrServiceUptimeMs,
+  AttrServiceHeartbeatInterval,
+  AttrServiceStopReason,
+  AttrDeploymentKind,
+  AttrRssBytes,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  MIN_HEARTBEAT_INTERVAL_MS,
+  MAX_HEARTBEAT_INTERVAL_MS,
+} from './service.js'
+export type { ServiceOptions } from './service.js'
 export type {
   CommandResult,
   CounterOptions,

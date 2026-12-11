@@ -3,9 +3,10 @@ import { errNoProviderResolved } from './errors.js'
 
 /**
  * Resolves the consent tier that should be used for the current
- * process. Consulted once per {@link Client}, synchronously, at
- * construction time (cached for the process lifetime — consent is not
- * expected to change mid-invocation of a short-lived CLI command).
+ * process. Consulted synchronously when the {@link Client} is built, and
+ * again at every heartbeat of a long-running command
+ * (`Client.startService`), where a lower tier than the one in force applies
+ * from then on and a higher one is ignored until restart.
  *
  * `resolve` here is **synchronous**: Node's single-threaded event loop
  * has no way to synchronously await a Promise, and `createClient` must

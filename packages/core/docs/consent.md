@@ -367,9 +367,16 @@ expected to change mid-command):
    `options.defaultTier` is used — `Tier.Anonymous` if that wasn't set
    either.
 
-Once resolved, the tier is fixed for the `Client`'s lifetime. There is
-no code path that re-escalates it later, including from inside
-`record*` calls — every call re-checks the resolved tier against what
+Once resolved, the tier never goes up for the `Client`'s lifetime.
+
+**Long-running commands.** A service run (`client.startService`) can last
+days, during which the user may change their mind. At every heartbeat the
+`Client` calls `consentProvider.resolve()` again (a throw counts as
+`defaultTier`). A lower tier applies at once, to every record from then on;
+a higher one is ignored until the process restarts.
+
+There is no code path that re-escalates the tier, including from inside
+`record*` calls — every call re-checks the tier in force against what
 it's trying to emit and drops (never upgrades) on mismatch.
 
 ## `ConsentProvider`
