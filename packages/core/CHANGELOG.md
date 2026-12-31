@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.10.0](https://github.com/getargvio/argvio-node/compare/argvio-v0.9.0...argvio-v0.10.0) (2026-12-31)
+
+
+### Features
+
+* let each CLI decide which runs failed ([f0d6195](https://github.com/getargvio/argvio-node/commit/f0d6195350eb40f43ffe893dd1517856c963c4b2))
+* let each CLI decide which runs failed ([9cb4e7c](https://github.com/getargvio/argvio-node/commit/9cb4e7c3ef538e0bf84868bdcbaae327ecc8a8ff))
+* record the steps of a command and its default flags ([c7c9429](https://github.com/getargvio/argvio-node/commit/c7c942984235830465e31dfce1f2ea4152831680))
+* record the steps of a command and its default flags ([4afaca9](https://github.com/getargvio/argvio-node/commit/4afaca96d163a1c2587bbf3825dcfc332b2efe87))
+
 ## [0.9.0](https://github.com/getargvio/argvio-node/compare/argvio-v0.8.1...argvio-v0.9.0) (2026-12-11)
 
 

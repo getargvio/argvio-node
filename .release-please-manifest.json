@@ -1,5 +1,5 @@
 {
-  "packages/core": "0.9.0",
-  "packages/yargs": "0.6.0",
-  "packages/commander": "0.6.0"
+  "packages/core": "0.10.0",
+  "packages/yargs": "0.7.0",
+  "packages/commander": "0.7.0"
 }
