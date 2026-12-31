@@ -68,6 +68,56 @@ function extractFlagNames(rawArgs: readonly string[]): string[] {
   return [...names]
 }
 
+/** What yargs knows about the options declared so far; `getOptions` is missing from its types. */
+interface YargsOptions {
+  getOptions?: () => {
+    key?: Record<string, unknown>
+    alias?: Record<string, readonly string[]>
+    hiddenOptions?: readonly string[]
+  }
+  getDeprecatedOptions?: () => Record<string, unknown>
+}
+
+/**
+ * Names, never values, of the options the resolved command accepts that were
+ * not passed on the command line. Hidden and deprecated options, `--help` and
+ * `--version` are left out. Empty if yargs doesn't expose its options.
+ */
+function defaultFlagNames(yargsInstance: Argv, rawArgs: readonly string[]): string[] {
+  try {
+    const internals = yargsInstance as unknown as YargsOptions
+    const { key = {}, alias = {}, hiddenOptions = [] } = internals.getOptions?.() ?? {}
+    const aliases = new Set(Object.values(alias).flat())
+    const left = new Set([
+      'help',
+      'version',
+      ...hiddenOptions,
+      ...Object.keys(internals.getDeprecatedOptions?.() ?? {}),
+    ])
+    const camel = (name: string): string =>
+      name.replace(/-+([^-])/g, (_, c: string) => c.toUpperCase())
+    const passed = new Set<string>()
+    for (const token of rawArgs) {
+      if (token === '--') break
+      for (const name of extractFlagNames([token])) {
+        // "-abc" is a, b and c; "--no-color" and "--a.b" set color and a.
+        const names = token.startsWith('--')
+          ? [name, name.replace(/^no-/, ''), name.split('.')[0] ?? name]
+          : [name, ...name]
+        for (const n of names) passed.add(camel(n))
+      }
+    }
+    return Object.keys(key).filter(
+      (name) =>
+        !aliases.has(name) &&
+        !left.has(name) &&
+        ![name, ...(alias[name] ?? [])].some((n) => passed.has(camel(n))),
+    )
+  } catch {
+    return []
+  }
+}
+
 /**
  * The command path yargs has resolved, as `"script sub leaf"`. Built from
  * the commands yargs matched, never from `argv._`, which also holds any
@@ -216,6 +266,7 @@ export function instrumentYargs(
   yargsInstance.exitProcess(false)
 
   let lastCommandPath = ''
+  let lastDefaultFlagNames: string[] = []
   let rawArgs: readonly string[] = []
   let unknownCommandReported = false
   const services = new Set(
@@ -267,6 +318,7 @@ export function instrumentYargs(
       if (failsAsUnknownCommand(yargsInstance, argv)) return
 
       lastCommandPath = commandPathFrom(argv, resolvedCommands())
+      lastDefaultFlagNames = defaultFlagNames(yargsInstance, rawArgs)
       client.recordCommandInvocation(lastCommandPath, extractFlagNames(rawArgs))
     }, true)
   }
@@ -324,6 +376,7 @@ export function instrumentYargs(
         client.recordCommand({
           path: lastCommandPath,
           flagNames: extractFlagNames(rawArgs),
+          defaultFlagNames: lastDefaultFlagNames,
           startMs: start,
           durationMs: Date.now() - start,
           exitCode,

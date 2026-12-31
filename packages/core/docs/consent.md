@@ -34,22 +34,23 @@ names. Every taxonomy method still emits _something_ at this tier — an
 aggregate counter increment — so vendors get install/usage volume
 numbers even from users who've never made a choice.
 
-| Method                                          | What's emitted at Anonymous                                       |
-| ----------------------------------------------- | ----------------------------------------------------------------- |
-| `recordSessionStart`/`recordSessionEnd`         | `cli.sessions` counter increment only                             |
-| `recordCommandInvocation`                       | `cli.invocations` counter increment only                          |
-| `recordExitCode`                                | exit code, no command path                                        |
-| `recordLatency`                                 | duration, no command path                                         |
-| `recordHelpFlagUsage`                           | a bare "help was used" event, no command path                     |
-| `recordError`                                   | `cli.errors` counter increment by command; no category, no event  |
-| `recordFeatureActivated`                        | nothing                                                           |
-| `recordCounter`                                 | `cli.counter` increment: name and optional label only             |
-| `recordDuration`                                | `cli.measure` timing: name and optional label only                |
-| `counter(...).add` / `duration(...).record`     | the same metrics, with `cli.dim.<key>` dimensions                 |
-| `recordCommand` memory and CPU time             | nothing                                                           |
-| `recordSessionStart` size, startup, environment | nothing                                                           |
-| `recordSessionStart` config count, auth state   | nothing                                                           |
-| `recordUnknownCommand`                          | a bare `cli.command.unknown` event: no suggestion, no identifiers |
+| Method                                          | What's emitted at Anonymous                                                                                                                                          |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `recordSessionStart`/`recordSessionEnd`         | `cli.sessions` counter increment only                                                                                                                                |
+| `recordCommandInvocation`                       | `cli.invocations` counter increment only                                                                                                                             |
+| `recordExitCode`                                | exit code, no command path                                                                                                                                           |
+| `recordLatency`                                 | duration, no command path                                                                                                                                            |
+| `recordHelpFlagUsage`                           | a bare "help was used" event, no command path                                                                                                                        |
+| `recordError`                                   | `cli.errors` counter increment by command; no category, no event                                                                                                     |
+| `recordFeatureActivated`                        | nothing                                                                                                                                                              |
+| `recordCounter`                                 | `cli.counter` increment: name and optional label only                                                                                                                |
+| `recordDuration`                                | `cli.measure` timing: name and optional label only                                                                                                                   |
+| `counter(...).add` / `duration(...).record`     | the same metrics, with `cli.dim.<key>` dimensions                                                                                                                    |
+| `recordCommand` memory and CPU time             | nothing                                                                                                                                                              |
+| `recordSessionStart` size, startup, environment | nothing                                                                                                                                                              |
+| `recordSessionStart` config count, auth state   | nothing                                                                                                                                                              |
+| `recordUnknownCommand`                          | a bare `cli.command.unknown` event: no suggestion, no identifiers                                                                                                    |
+| `recordStep`                                    | a `cli.step.<name>` span: name, status, reason, counts and finding identifiers, all fixed in your code, sharing a random trace ID with the command's span and events |
 
 ### Tier.Basic
 
@@ -67,6 +68,10 @@ Also adds:
   session start, command invoked, command completed, feature activated and error
   events, so
   the server can follow one install across invocations.
+- `recordCommand` adds the names of the flags the user set (`cli.flag.names`)
+  and of the others the command accepts, left at their default
+  (`cli.flag.defaults`), to the command span. Never a value, not even a default
+  one, since a default can be computed on the user's machine.
 - `recordFeatureActivated(feature, commandPath?)` starts emitting a
   `cli.feature.activated` event: the feature name, the command name if
   `commandPath` is given, and the session and install IDs. The feature name

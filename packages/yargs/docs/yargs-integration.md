@@ -136,6 +136,11 @@ best-effort extraction, not a security boundary being loosened (there
 is still no code path anywhere in `@getargvio/argvio` that accepts flag
 _values_).
 
+The options the command accepts that were not on the command line are reported
+too, on the command span and by name only, without hidden and deprecated ones,
+`--help` and `--version`. yargs doesn't say where a value came from, so an
+option set by `.env()` or `.config()` counts as left at its default.
+
 ## Options
 
 ```ts
