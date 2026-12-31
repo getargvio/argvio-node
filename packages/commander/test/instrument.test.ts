@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Command, CommanderError } from 'commander'
+import { Command, CommanderError, Option } from 'commander'
 
 import { createClient, ErrorCategory, StaticProvider, Tier } from '@getargvio/argvio'
 import type { Client } from '@getargvio/argvio'
@@ -53,6 +53,34 @@ describe('instrumentCommander', () => {
         path: 'testcli greet',
         exitCode: 0,
         durationMs: expect.any(Number),
+      }),
+    )
+  })
+
+  it('lists the flags passed and the ones left at their default, parents included', async () => {
+    const client = makeClient()
+    const recordCommand = vi.spyOn(client, 'recordCommand')
+    process.env['TESTCLI_REGION'] = 'eu'
+
+    const program = buildProgram()
+      .version('1.0.0')
+      .option('--config <path>', 'config', '/home/someone/x')
+      .option('--trace')
+    program
+      .command('scan')
+      .option('--rate <n>', 'rate', '10')
+      .option('--deep')
+      .addOption(new Option('--region <r>').env('TESTCLI_REGION'))
+      .addOption(new Option('--internal').hideHelp())
+      .action(() => {})
+    instrumentCommander(program, client)
+    await program.parseAsync(['node', 'testcli', '--trace', 'scan', '--deep'])
+    delete process.env['TESTCLI_REGION']
+
+    expect(recordCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        flagNames: ['deep', 'trace'],
+        defaultFlagNames: ['rate', 'config'],
       }),
     )
   })

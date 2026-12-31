@@ -1,5 +1,5 @@
 import { SpanStatusCode } from '@opentelemetry/api'
-import type { Counter, Histogram, Tracer } from '@opentelemetry/api'
+import type { Context, Counter, Histogram, Tracer } from '@opentelemetry/api'
 import { SeverityNumber } from '@opentelemetry/api-logs'
 import type { LogAttributes, Logger } from '@opentelemetry/api-logs'
 import { LoggerProvider, BatchLogRecordProcessor } from '@opentelemetry/sdk-logs'
@@ -23,6 +23,9 @@ import {
 import type { OperationKind, Outcome } from './operation.js'
 import type { ServiceHost, ServiceOptions } from './service.js'
 import { buildExporters } from './otlp.js'
+import { CommandRun, RunIdGenerator } from './run.js'
+import { MAX_STEPS, SpanStepPrefix, StepStatus, stepAttrs, stepStatus } from './step.js'
+import type { Step } from './step.js'
 import { buildResource } from './resource.js'
 import { isDoNotTrackRequested } from './consentEnv.js'
 import { setDefaultClient } from './defaultClient.js'
@@ -47,6 +50,7 @@ import {
   AttrErrorStack,
   AttrErrorType,
   AttrExitCode,
+  AttrFlagDefaults,
   AttrFlagNames,
   AttrHelpFlag,
   AttrInstallId,
@@ -79,6 +83,7 @@ import {
   MetricMeasure,
   MetricValue,
   MAX_ACTIVATION_FEATURE_LENGTH,
+  MAX_DEFAULT_FLAG_NAMES,
   MAX_DIMS,
   MEASURE_BUCKET_BOUNDARIES_MS,
   VALUE_BUCKET_BOUNDARIES,
@@ -272,6 +277,12 @@ export interface CommandResult {
   path: string
   /** Names (never values) of the flags the user set. Only sent at `Tier.Basic`+. */
   flagNames?: readonly string[]
+  /**
+   * Names of the other flags the command accepts, which it ran with the
+   * default of. Never their values, which may be computed on the user's
+   * machine. Only sent at `Tier.Basic`+, at most 256.
+   */
+  defaultFlagNames?: readonly string[]
   /** When the command began, in epoch milliseconds. Defaults to `durationMs` before now. */
   startMs?: number
   /** How long the command ran, in milliseconds. */
@@ -287,6 +298,7 @@ interface ClientParams {
   configCustomizedCount?: Lazy<number> | undefined
   authState?: Lazy<AuthState> | undefined
   tracer?: Tracer
+  idGenerator?: RunIdGenerator
   disabled: boolean
   initError: Error | null
   tier: Tier
@@ -350,6 +362,9 @@ export class Client {
   private installIdLoading = false
   private readonly activatedFeatures = new Set<string>()
   private readonly tracer: Tracer | undefined
+  private readonly idGenerator: RunIdGenerator
+  /** The last command started, undefined before the first. */
+  private run: CommandRun | undefined
 
   private readonly tracerProvider: NodeTracerProvider | undefined
   private readonly meterProvider: MeterProvider | undefined
@@ -392,6 +407,7 @@ export class Client {
     this.configCustomizedCount = params.configCustomizedCount
     this.authState = params.authState
     this.tracer = params.tracer
+    this.idGenerator = params.idGenerator ?? new RunIdGenerator()
   }
 
   private enabled(): boolean {
@@ -416,14 +432,32 @@ export class Client {
     return { [RESOURCE_ATTR_TIER]: tierToString(this.tier) }
   }
 
-  private emitEvent(name: string, severity: SeverityNumber, attributes: Attributes = {}): void {
+  private emitEvent(
+    name: string,
+    severity: SeverityNumber,
+    attributes: Attributes = {},
+    context?: Context,
+  ): void {
     this.queue.push(() => {
-      this.emitEventNow(name, severity, attributes)
+      this.emitEventNow(name, severity, attributes, context)
     })
   }
 
-  private emitEventNow(name: string, severity: SeverityNumber, attributes: Attributes = {}): void {
+  /** The command being run, started here if `recordCommandInvocation` was not called. */
+  private currentRun(): CommandRun {
+    if (!this.run || this.run.ended) this.run = new CommandRun()
+    return this.run
+  }
+
+  /** `context` is a command's, for an event that belongs to one. */
+  private emitEventNow(
+    name: string,
+    severity: SeverityNumber,
+    attributes: Attributes = {},
+    context?: Context,
+  ): void {
     this.logger?.emit({
+      ...(context && { context }),
       eventName: name,
       timestamp: Date.now(),
       severityNumber: severity,
@@ -579,11 +613,14 @@ export class Client {
         attrs[AttrFlagNames] = [...flagNames]
       }
       const sessionId = this.ensureSessionId()
+      const run = (this.run = new CommandRun())
       this.queue.push(() => {
-        this.emitEventNow(EventCommandInvoked, SeverityNumber.INFO, {
-          ...attrs,
-          ...this.identityAttrs(sessionId),
-        })
+        this.emitEventNow(
+          EventCommandInvoked,
+          SeverityNumber.INFO,
+          { ...attrs, ...this.identityAttrs(sessionId) },
+          run.context,
+        )
       })
     }, this.counters)
   }
@@ -620,6 +657,8 @@ export class Client {
         spanAttrs[AttrFlagNames] = [...result.flagNames]
       }
       if (tierAllows(this.tier, Tier.Basic)) {
+        const defaults = (result.defaultFlagNames ?? []).slice(0, MAX_DEFAULT_FLAG_NAMES)
+        if (defaults.length > 0) spanAttrs[AttrFlagDefaults] = defaults
         // Read now, as the command completes, rather than in the queued job,
         // which runs on a later tick.
         const { peakRssBytes, cpuTimeMs } = readProcessResourceUsage()
@@ -627,11 +666,16 @@ export class Client {
         if (cpuTimeMs !== undefined) spanAttrs[AttrCpuTimeMs] = cpuTimeMs
       }
       const sessionId = this.ensureSessionId()
+      const run = this.currentRun()
+      run.ended = true
       this.queue.push(() => {
-        const span = this.tracer?.startSpan(SpanCommandPrefix + name, {
-          startTime: startMs,
-          attributes: spanAttrs,
-        })
+        const span = this.idGenerator.startAs(run, () =>
+          this.tracer?.startSpan(
+            SpanCommandPrefix + name,
+            { startTime: startMs, attributes: spanAttrs },
+            run.parent,
+          ),
+        )
         if (result.exitCode !== 0) span?.setStatus({ code: SpanStatusCode.ERROR })
         span?.end(startMs + durationMs)
         this.invocationsCounter?.add(1, attrs)
@@ -640,12 +684,54 @@ export class Client {
         // The completed event ties the outcome to the session and install,
         // which the span can't carry; the server's activation and friction
         // views are built from it.
-        this.emitEventNow(EventCommandCompleted, SeverityNumber.INFO, {
-          [AttrCommandName]: name,
-          [AttrExitCode]: result.exitCode,
-          [AttrDurationMs]: Math.round(durationMs),
-          ...this.identityAttrs(sessionId),
-        })
+        this.emitEventNow(
+          EventCommandCompleted,
+          SeverityNumber.INFO,
+          {
+            [AttrCommandName]: name,
+            [AttrExitCode]: result.exitCode,
+            [AttrDurationMs]: Math.round(durationMs),
+            ...this.identityAttrs(sessionId),
+          },
+          run.context,
+        )
+      })
+    }, this.counters)
+  }
+
+  /**
+   * Records one step of the running command (a check of a scan, a phase of a
+   * build) as a `cli.step.<name>` span, child of the span `recordCommand`
+   * emits when the command ends. Call it when the step is over, before the
+   * command ends.
+   *
+   * Report a step repeated over many items once, with `runs`: at most
+   * {@link MAX_STEPS} steps are recorded per command. An invalid `name` drops
+   * the step, an invalid `reason` or finding only itself. Steps are for
+   * commands that end; a long-running process uses {@link recordOperation}.
+   *
+   * **Accepted at every tier**, like counters: names, reasons and findings
+   * must be fixed identifiers chosen in code, never user input. Never throws,
+   * and does nothing on a disabled Client.
+   */
+  recordStep(step: Step): void {
+    safeRun(() => {
+      if (!isValidIdentifier(step.name) || !this.gate(Tier.Anonymous)) return
+      const run = this.currentRun()
+      if (++run.steps > MAX_STEPS) return
+      const durationMs = Math.max(0, step.durationMs)
+      const startMs = step.startMs ?? Date.now() - durationMs
+      const status = stepStatus(step.status)
+      const attributes: Attributes = { ...this.tierAttr(), ...stepAttrs(step) }
+      this.queue.push(() => {
+        const span = this.tracer?.startSpan(
+          SpanStepPrefix + step.name,
+          { startTime: startMs, attributes },
+          run.context,
+        )
+        if (status === StepStatus.Ok) span?.setStatus({ code: SpanStatusCode.OK })
+        if (status === StepStatus.Error) span?.setStatus({ code: SpanStatusCode.ERROR })
+        span?.end(startMs + durationMs)
       })
     }, this.counters)
   }
@@ -674,11 +760,14 @@ export class Client {
       const attrs: Attributes = { [AttrActivationFeature]: name }
       if (commandPath) attrs[AttrCommandName] = this.name(commandPath)
       const sessionId = this.ensureSessionId()
+      const context = this.run?.context
       this.queue.push(() => {
-        this.emitEventNow(EventFeatureActivated, SeverityNumber.INFO, {
-          ...attrs,
-          ...this.identityAttrs(sessionId),
-        })
+        this.emitEventNow(
+          EventFeatureActivated,
+          SeverityNumber.INFO,
+          { ...attrs, ...this.identityAttrs(sessionId) },
+          context,
+        )
       })
     }, this.counters)
   }
@@ -759,13 +848,16 @@ export class Client {
         if (isValidIdentifier(reason)) attrs[AttrErrorReason] = reason
       }
       const sessionId = this.ensureSessionId()
+      const context = this.run?.context
       this.queue.push(() => {
         this.errorEventsCounter?.add(1, { ...this.tierAttr(), ...attrs })
         if (basic) {
-          this.emitEventNow(EventErrorRaised, SeverityNumber.ERROR, {
-            ...attrs,
-            ...this.identityAttrs(sessionId),
-          })
+          this.emitEventNow(
+            EventErrorRaised,
+            SeverityNumber.ERROR,
+            { ...attrs, ...this.identityAttrs(sessionId) },
+            context,
+          )
         }
       })
     }, this.counters)
@@ -989,7 +1081,7 @@ export class Client {
         [AttrErrorMessage]: err.message,
       }
       if (stack) attrs[AttrErrorStack] = stack
-      this.emitEvent(EventErrorRaised, SeverityNumber.ERROR, attrs)
+      this.emitEvent(EventErrorRaised, SeverityNumber.ERROR, attrs, this.run?.context)
     }, this.counters)
   }
 
@@ -1256,8 +1348,10 @@ function buildClient(
     const exporters = buildExporters(cfg)
     const resource = buildResource(cfg)
 
+    const idGenerator = new RunIdGenerator()
     const tracerProvider = new NodeTracerProvider({
       resource,
+      idGenerator,
       spanProcessors: [
         new BatchSpanProcessor(exporters.trace, {
           maxQueueSize: cfg.queueSize,
@@ -1295,6 +1389,7 @@ function buildClient(
       configCustomizedCount: cfg.configCustomizedCount,
       authState: cfg.authState,
       tracer: tracerProvider.getTracer(INSTRUMENTATION_NAME),
+      idGenerator,
       disabled: false,
       initError: null,
       tier,

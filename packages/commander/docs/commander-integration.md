@@ -94,10 +94,15 @@ real failure.
 
 ### Option names, not values
 
-`changedOptionNames` uses `Command#getOptionValueSource(key) === 'cli'`
+`optionNames` uses `Command#getOptionValueSource(key) === 'cli'`
 to find options the user actually passed on the command line (as
 opposed to defaults, env-sourced, or config-sourced values). It only
 ever extracts option _names_, never values.
+
+The options of the command and of its parents that were left at their default
+are reported too, on the command span and by name only. Hidden options,
+`--help` and `--version` are left out, and an option set from the environment
+or a config file is in neither list.
 
 ## Options
 

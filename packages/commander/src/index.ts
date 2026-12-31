@@ -56,16 +56,33 @@ function isServicePath(path: string, services: ReadonlySet<string>): boolean {
   return services.has(words.join('.'))
 }
 
-/** Names of options the user explicitly passed on the command line — never their values. */
-function changedOptionNames(cmd: Command): string[] {
-  const names: string[] = []
-  for (const option of cmd.options) {
-    const key = option.attributeName()
-    if (cmd.getOptionValueSource(key) === 'cli') {
-      names.push(option.long?.replace(/^--/, '') ?? option.short?.replace(/^-/, '') ?? key)
+/**
+ * Names, never values, of the options `cmd` accepts, its own and those of its
+ * parents: the ones the user passed on the command line, and the ones left at
+ * their default. An option set from the environment or a config file is in
+ * neither. Hidden options, `--help` and `--version` are not listed as defaults.
+ */
+function optionNames(cmd: Command): { changed: string[]; defaults: string[] } {
+  const changed = new Set<string>()
+  const defaults = new Set<string>()
+  for (let current: Command | null = cmd; current; current = current.parent) {
+    for (const option of current.options) {
+      const key = option.attributeName()
+      const name = option.long?.replace(/^--/, '') ?? option.short?.replace(/^-/, '') ?? key
+      const source = current.getOptionValueSource(key)
+      if (source === 'cli') {
+        changed.add(name)
+      } else if (
+        (source === undefined || source === 'default') &&
+        !option.hidden &&
+        name !== 'help' &&
+        name !== 'version'
+      ) {
+        defaults.add(name)
+      }
     }
   }
-  return names
+  return { changed: [...changed], defaults: [...defaults].filter((name) => !changed.has(name)) }
 }
 
 /** The full command path (e.g. `"mycli sub leaf"`), walking up to the root command. */
@@ -202,6 +219,7 @@ export function instrumentCommander(
 
   let lastCommandPath = program.name()
   let lastFlagNames: string[] = []
+  let lastDefaultFlagNames: string[] = []
   const services = new Set((options.services ?? []).map(serviceKey).filter(Boolean))
   // The preAction hook sets it while parseAsync is awaited, which
   // control-flow narrowing can't see: read it through startedService().
@@ -220,7 +238,9 @@ export function instrumentCommander(
   if (captureInvocation) {
     program.hook('preAction', (_thisCommand, actionCommand) => {
       lastCommandPath = commandPath(actionCommand)
-      lastFlagNames = changedOptionNames(actionCommand)
+      const { changed, defaults } = optionNames(actionCommand)
+      lastFlagNames = changed
+      lastDefaultFlagNames = defaults
       client.recordCommandInvocation(lastCommandPath, lastFlagNames)
     })
   }
@@ -242,6 +262,7 @@ export function instrumentCommander(
       client.recordCommand({
         path: lastCommandPath,
         flagNames: lastFlagNames,
+        defaultFlagNames: lastDefaultFlagNames,
         startMs: start,
         durationMs: Date.now() - start,
         exitCode,

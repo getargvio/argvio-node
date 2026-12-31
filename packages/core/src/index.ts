@@ -35,6 +35,20 @@ export {
   MAX_OPERATION_NAMES,
   MAX_OPERATION_NAME_LENGTH,
 } from './operation.js'
+export {
+  StepStatus,
+  SpanStepPrefix,
+  AttrStepName,
+  AttrStepStatus,
+  AttrStepReason,
+  AttrStepRuns,
+  AttrStepFailedRuns,
+  AttrStepRequests,
+  AttrStepFindings,
+  AttrStepCleanFindings,
+  MAX_STEPS,
+} from './step.js'
+export type { Step } from './step.js'
 export { httpHandler, expressMiddleware, fastifyPlugin } from './http.js'
 export type {
   CommandResult,
@@ -103,6 +117,7 @@ export {
   AttrAuthState,
   AttrCommandSuggestion,
   AttrFlagNames,
+  AttrFlagDefaults,
   AttrSessionId,
   AttrInstallId,
   AttrHelpFlag,

@@ -70,6 +70,8 @@ export const AttrAuthState = 'cli.auth.state'
 export const AttrCommandSuggestion = 'cli.command.suggestion'
 /** `Tier.Basic`+. */
 export const AttrFlagNames = 'cli.flag.names'
+/** `Tier.Basic`+. The flags left at their default, names only. On the command span. */
+export const AttrFlagDefaults = 'cli.flag.defaults'
 /** `Tier.Basic`+. */
 export const AttrSessionId = 'cli.session_id'
 /** `Tier.Basic`+. */
@@ -186,6 +188,9 @@ export const VALUE_BUCKET_BOUNDARIES: readonly number[] = [
 
 /** The server's max_length for `cli.command.name`. */
 const MAX_COMMAND_NAME_LENGTH = 128
+
+/** The server's max_items for `cli.flag.defaults`. */
+export const MAX_DEFAULT_FLAG_NAMES = 256
 
 /** The server's max_length for `cli.activation.feature`. */
 export const MAX_ACTIVATION_FEATURE_LENGTH = 64

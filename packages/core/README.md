@@ -233,6 +233,33 @@ The outcome is `ok`, `client_error` (4xx), `server_error` (5xx) or `canceled`
 (the client went away). At `Tier.Basic`+ each data point carries the install
 ID, so the server can count the installs using each operation.
 
+## Steps of a command
+
+A command that does several distinct things (the checks of a scan, the phases
+of a build) can report each one, so a trace of the run shows what it did, how
+long each part took and how it ended:
+
+```ts
+client.recordStep({
+  name: 'jwt.alg_none',
+  status: StepStatus.Ok, // or Skipped, Error with a reason
+  startMs,
+  durationMs: Date.now() - startMs,
+  runs: 12, // one step over 12 items, reported once
+  findings: ['jwt-alg-none'],
+  cleanFindings: ['jwt-weak-secret'],
+})
+```
+
+Each step is a `cli.step.<name>` span under the command's own span. Record
+steps before the command ends (the yargs and commander packages record the
+command for you). At most 400 are sent per command, so report a step repeated
+over many items once, with `runs`.
+
+> **Steps are accepted at every tier**, anonymous included, like counters.
+> Names, reasons and findings must be identifiers fixed in your code, never
+> user input. Values that don't match `^[a-z0-9][a-z0-9._-]*$` are dropped.
+
 ## Config customization and auth state
 
 Two facts only your CLI knows can be reported on the session start event, at
@@ -266,12 +293,12 @@ states, is dropped and the attribute omitted; telemetry never breaks your CLI.
 Every signal this SDK emits carries a `cli.analytics.tier` attribute
 and is shaped by the tier the current session resolved to:
 
-| Tier                  | Adds                                                                                                    |
-| --------------------- | ------------------------------------------------------------------------------------------------------- |
-| `Anonymous` (default) | aggregate invocation/session/exit counts only, no identifiers; vendor counters                          |
-| `Basic`               | command path, flag names, session and install IDs, error types and reasons, config count and auth state |
-| `Full`                | reserved: nothing beyond `Basic` in this SDK                                                            |
-| `OptIn`               | raw error messages and stack traces, via `client.optIn()` only                                          |
+| Tier                  | Adds                                                                                                                                          |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Anonymous` (default) | aggregate invocation/session/exit counts only, no identifiers; vendor counters and command steps                                              |
+| `Basic`               | command path, names of the flags set and left at their default, session and install IDs, error types and reasons, config count and auth state |
+| `Full`                | reserved: nothing beyond `Basic` in this SDK                                                                                                  |
+| `OptIn`               | raw error messages and stack traces, via `client.optIn()` only                                                                                |
 
 The SDK enforces this client-side — it is structurally difficult to
 call a lower-tier method with a higher-tier field (e.g. `recordError`

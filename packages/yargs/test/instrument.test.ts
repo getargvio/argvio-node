@@ -64,6 +64,34 @@ describe('instrumentYargs', () => {
     )
   })
 
+  it('lists the flags left at their default', async () => {
+    const client = makeClient()
+    const recordCommand = vi.spyOn(client, 'recordCommand')
+    const y = buildY()
+      .option('config', { type: 'string', default: '/home/someone/x' })
+      .command(
+        'scan',
+        'scan',
+        (b) =>
+          b
+            .option('dry-run', { type: 'boolean', alias: 'n' })
+            .option('color', { type: 'boolean', default: true })
+            .option('rate', { type: 'number', default: 10 })
+            .option('secret', { hidden: true })
+            .option('old', { deprecated: true }),
+        () => {},
+      )
+    await instrumentYargs(y, client).parseAsync(['scan', '-n', '--no-color'])
+
+    expect(recordCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: 'testcli scan',
+        flagNames: ['n', 'no-color'],
+        defaultFlagNames: ['config', 'rate'],
+      }),
+    )
+  })
+
   it('records a synchronously-thrown handler error and rethrows it', async () => {
     const client = makeClient()
     const recordError = vi.spyOn(client, 'recordError')
