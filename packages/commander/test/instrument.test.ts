@@ -1,8 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Command, CommanderError, Option } from 'commander'
 
-import { createClient, ErrorCategory, StaticProvider, Tier } from '@getargvio/argvio'
-import type { Client } from '@getargvio/argvio'
+import {
+  CommandOutcome,
+  createClient,
+  ErrorCategory,
+  StaticProvider,
+  Tier,
+} from '@getargvio/argvio'
+import type { Client, OutcomeFunction } from '@getargvio/argvio'
 
 import { instrument, instrumentCommander } from '../src/index.js'
 
@@ -103,6 +109,37 @@ describe('instrumentCommander', () => {
         durationMs: expect.any(Number),
       }),
     )
+  })
+
+  it('lets the CLI decide which runs failed', async () => {
+    class FindingsError extends Error {}
+    const run = async (thrown: Error, outcome?: OutcomeFunction) => {
+      const client = makeClient()
+      const recordCommand = vi.spyOn(client, 'recordCommand')
+      const recordError = vi.spyOn(client, 'recordError')
+      const program = buildProgram()
+      program.command('scan').action(() => {
+        throw thrown
+      })
+      instrumentCommander(program, client, { ...(outcome && { outcome }) })
+      await expect(program.parseAsync(['node', 'testcli', 'scan'])).rejects.toBe(thrown)
+      const recorded = recordCommand.mock.calls[0]?.[0]
+      expect(recorded?.exitCode).toBe(1)
+      return { outcome: recorded?.outcome, errors: recordError.mock.calls.length }
+    }
+    const scanner: OutcomeFunction = ({ commandPath, exitCode, error }) =>
+      commandPath === 'testcli scan' && exitCode === 1 && error instanceof FindingsError
+        ? CommandOutcome.Success
+        : undefined
+
+    const found = new FindingsError('found')
+    expect(await run(found)).toEqual({ outcome: undefined, errors: 1 })
+    expect(await run(found, scanner)).toEqual({ outcome: 'success', errors: 0 })
+    expect(await run(new Error('broke'), scanner)).toEqual({ outcome: undefined, errors: 1 })
+    const buggy = () => {
+      throw new Error('bug')
+    }
+    expect(await run(found, buggy)).toEqual({ outcome: undefined, errors: 1 })
   })
 
   it('passes the reason when classify returns a category and a reason', async () => {

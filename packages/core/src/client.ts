@@ -23,6 +23,8 @@ import {
 import type { OperationKind, Outcome } from './operation.js'
 import type { ServiceHost, ServiceOptions } from './service.js'
 import { buildExporters } from './otlp.js'
+import { commandFailed, commandOutcome } from './outcome.js'
+import type { CommandOutcome } from './outcome.js'
 import { CommandRun, RunIdGenerator } from './run.js'
 import { MAX_STEPS, SpanStepPrefix, StepStatus, stepAttrs, stepStatus } from './step.js'
 import type { Step } from './step.js'
@@ -55,6 +57,7 @@ import {
   AttrHelpFlag,
   AttrInstallId,
   AttrInstallMethod,
+  AttrOutcome,
   AttrMeasureLabel,
   AttrMeasureName,
   AttrPeakRssBytes,
@@ -287,8 +290,13 @@ export interface CommandResult {
   startMs?: number
   /** How long the command ran, in milliseconds. */
   durationMs: number
-  /** The command's exit code; non-zero counts as an error. */
+  /** The command's exit code. It is always reported as given. */
   exitCode: number
+  /**
+   * Whether the command failed, when `exitCode` doesn't say it. Omitted, or
+   * anything but a `CommandOutcome`, any non-zero `exitCode` is a failure.
+   */
+  outcome?: CommandOutcome | undefined
 }
 
 interface ClientParams {
@@ -652,7 +660,13 @@ export class Client {
         [AttrCommandName]: name,
         [AttrExitCode]: result.exitCode,
       }
-      const spanAttrs: Attributes = { ...attrs, [AttrDurationMs]: Math.round(durationMs) }
+      const outcome = commandOutcome(result.outcome)
+      const outcomeAttrs: Attributes = outcome ? { [AttrOutcome]: outcome } : {} // not on the metrics
+      const spanAttrs: Attributes = {
+        ...attrs,
+        ...outcomeAttrs,
+        [AttrDurationMs]: Math.round(durationMs),
+      }
       if (tierAllows(this.tier, Tier.Basic) && result.flagNames && result.flagNames.length > 0) {
         spanAttrs[AttrFlagNames] = [...result.flagNames]
       }
@@ -676,7 +690,7 @@ export class Client {
             run.parent,
           ),
         )
-        if (result.exitCode !== 0) span?.setStatus({ code: SpanStatusCode.ERROR })
+        if (commandFailed(outcome, result.exitCode)) span?.setStatus({ code: SpanStatusCode.ERROR })
         span?.end(startMs + durationMs)
         this.invocationsCounter?.add(1, attrs)
         this.latencyHist?.record(durationMs, attrs)
@@ -690,6 +704,7 @@ export class Client {
           {
             [AttrCommandName]: name,
             [AttrExitCode]: result.exitCode,
+            ...outcomeAttrs,
             [AttrDurationMs]: Math.round(durationMs),
             ...this.identityAttrs(sessionId),
           },

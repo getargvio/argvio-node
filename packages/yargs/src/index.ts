@@ -2,13 +2,15 @@ import type { Argv, Arguments } from 'yargs'
 
 import type { Client, ClientOptions, Service, ServiceOptions } from '@getargvio/argvio'
 import {
+  CommandOutcome,
   createClient,
+  decideOutcome,
   ErrorCategory,
   nearestCommand,
   StopReason,
   stopReasonFor,
 } from '@getargvio/argvio'
-import type { CommandCandidate } from '@getargvio/argvio'
+import type { CommandCandidate, OutcomeFunction } from '@getargvio/argvio'
 import type { ErrorCategory as ErrorCategoryType, ErrorClassification } from '@getargvio/argvio'
 
 const INVOCATION_MARKER = Symbol('argvio.recordedInvocation')
@@ -24,6 +26,15 @@ export interface YargsHookOptions {
    * error is recorded as `ErrorCategory.Unknown` with no reason.
    */
   classify?: (err: Error) => ErrorCategoryType | ErrorClassification
+  /**
+   * Decides whether a run failed, for a CLI whose non-zero exit codes are
+   * not all failures: return `CommandOutcome.Success` when the thrown error
+   * only says the command found something. A run declared a success records
+   * no error; its exit code is still reported. By default, and when this
+   * returns undefined, any non-zero exit code is a failure. Not called for
+   * `services`.
+   */
+  outcome?: OutcomeFunction
   /** Skip the best-effort help-flag capture (see docs/yargs-integration.md for why it's best-effort). */
   captureHelp?: boolean
   /** Skip the `middleware`-based command-invocation capture. */
@@ -371,8 +382,14 @@ export function instrumentYargs(
       }
       // Help output isn't a command run, same as in the cobra integration,
       // and neither is a lookup that found no command.
-      const recordCommand = (exitCode: number): void => {
-        if (helpRequested || unknownCommandReported) return
+      // Returns whether the run was declared a success.
+      const recordCommand = (exitCode: number, error?: Error): boolean => {
+        if (helpRequested || unknownCommandReported) return false
+        const outcome = decideOutcome(options.outcome, {
+          commandPath: lastCommandPath,
+          exitCode,
+          ...(error && { error }),
+        })
         client.recordCommand({
           path: lastCommandPath,
           flagNames: extractFlagNames(rawArgs),
@@ -380,7 +397,9 @@ export function instrumentYargs(
           startMs: start,
           durationMs: Date.now() - start,
           exitCode,
+          outcome,
         })
+        return outcome === CommandOutcome.Success
       }
 
       const start = Date.now()
@@ -411,7 +430,8 @@ export function instrumentYargs(
             // An aborted service stopped as asked; only a real failure is an error.
             if (reason !== StopReason.Error) throw err
           } else {
-            recordCommand(1)
+            const error = err instanceof Error ? err : new Error(String(err))
+            if (recordCommand(1, error)) throw err
           }
           if (unknownCommandReported) throw err
           const classified = classify(err instanceof Error ? err : new Error(String(err)))
