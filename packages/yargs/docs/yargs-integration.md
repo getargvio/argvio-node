@@ -155,6 +155,12 @@ instrumentYargs(yargsInstance, client, {
 })
 ```
 
+`outcome({ commandPath, exitCode, error })` — decides whether a run failed,
+for a CLI whose non-zero exit codes are not all failures (a scanner that
+found something). Return `CommandOutcome.Success`, `CommandOutcome.Failure`,
+or `undefined` to leave it to the exit code. A success records no error; the
+exit code is reported either way.
+
 `classify(err)` — maps a caught error to an `ErrorCategory`, or
 to `{ category, reason }` to also report a fixed-vocabulary reason
 (sent at `Tier.Basic`+ as `cli.error.reason`). The reason must be an

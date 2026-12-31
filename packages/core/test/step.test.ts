@@ -12,7 +12,9 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  AttrExitCode,
   AttrFlagDefaults,
+  AttrOutcome,
   AttrStepCleanFindings,
   AttrStepFailedRuns,
   AttrStepFindings,
@@ -181,6 +183,30 @@ describe('the events of a command', () => {
     }
     expect(event(EventSessionStarted)?.spanContext).toBeUndefined()
     expect(span('cli.step.next').spanContext().traceId).not.toBe(command.traceId)
+  })
+})
+
+describe('a declared outcome', () => {
+  it.each([
+    ['success', 1, 'success', false],
+    ['failure', 0, 'failure', true],
+    [undefined, 1, undefined, true],
+    ['whatever', 1, undefined, true],
+  ])('%s with exit code %i', async (outcome, exitCode, sent, failed) => {
+    const { client, span, event } = memoryClient(Tier.Anonymous)
+    client.recordCommand({
+      path: 'testcli scan',
+      durationMs: 1,
+      exitCode,
+      outcome: outcome as never,
+    })
+    await client.flush()
+    const command = span('cli.command.scan')
+    for (const attrs of [command.attributes, event(EventCommandCompleted)?.attributes ?? {}]) {
+      expect(attrs[AttrExitCode]).toBe(exitCode)
+      expect(attrs[AttrOutcome]).toBe(sent)
+    }
+    expect(command.status.code === SpanStatusCode.ERROR).toBe(failed)
   })
 })
 

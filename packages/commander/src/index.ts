@@ -3,13 +3,15 @@ import type { Command } from 'commander'
 
 import type { Client, ClientOptions, Service, ServiceOptions } from '@getargvio/argvio'
 import {
+  CommandOutcome,
   createClient,
+  decideOutcome,
   ErrorCategory,
   nearestCommand,
   StopReason,
   stopReasonFor,
 } from '@getargvio/argvio'
-import type { CommandCandidate } from '@getargvio/argvio'
+import type { CommandCandidate, OutcomeFunction } from '@getargvio/argvio'
 import type { ErrorCategory as ErrorCategoryType, ErrorClassification } from '@getargvio/argvio'
 
 /** Configures {@link instrumentCommander}. */
@@ -23,6 +25,15 @@ export interface CommanderHookOptions {
    * error is recorded as `ErrorCategory.Unknown` with no reason.
    */
   classify?: (err: Error) => ErrorCategoryType | ErrorClassification
+  /**
+   * Decides whether a run failed, for a CLI whose non-zero exit codes are
+   * not all failures: return `CommandOutcome.Success` when the thrown error
+   * only says the command found something. A run declared a success records
+   * no error; its exit code is still reported. By default, and when this
+   * returns undefined, any non-zero exit code is a failure. Not called for
+   * `services`.
+   */
+  outcome?: OutcomeFunction
   /** Skip the `outputHelp` wrapping. */
   captureHelp?: boolean
   /** Skip the `preAction` hook-based command-invocation capture. */
@@ -258,7 +269,13 @@ export function instrumentCommander(
     const start = Date.now()
     client.recordSessionStart()
     service = undefined
-    const recordCommand = (exitCode: number): void => {
+    // Returns whether the run was declared a success.
+    const recordCommand = (exitCode: number, error?: Error): boolean => {
+      const outcome = decideOutcome(options.outcome, {
+        commandPath: lastCommandPath,
+        exitCode,
+        ...(error && { error }),
+      })
       client.recordCommand({
         path: lastCommandPath,
         flagNames: lastFlagNames,
@@ -266,7 +283,9 @@ export function instrumentCommander(
         startMs: start,
         durationMs: Date.now() - start,
         exitCode,
+        outcome,
       })
+      return outcome === CommandOutcome.Success
     }
     try {
       const result = await originalParseAsync(...args)
@@ -297,8 +316,8 @@ export function instrumentCommander(
         // A failed lookup is an attempt, not an invocation or an error.
         recordUnknownCommand(program, client)
       } else if (!isControlFlowExit(err)) {
-        recordCommand(1)
         const error = err instanceof Error ? err : new Error(String(err))
+        if (recordCommand(1, error)) throw err
         const classified = classify(error)
         const { category, reason } =
           typeof classified === 'string' ? { category: classified } : classified

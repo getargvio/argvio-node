@@ -124,6 +124,11 @@ instrumentCommander(program, client, {
   from an error's message or type; only your own error handling knows
   which of your errors are user mistakes vs. network failures vs.
   internal bugs.
+- **`outcome({ commandPath, exitCode, error })`** decides whether a run failed,
+  for a CLI whose non-zero exit codes are not all failures (a scanner that
+  found something). Return `CommandOutcome.Success`, `CommandOutcome.Failure`,
+  or `undefined` to leave it to the exit code. A success records no error; the
+  exit code is reported either way.
 - **`captureHelp: false`** — skip the `outputHelp` wrapping, if you have
   your own help instrumentation you don't want touched.
 - **`captureInvocation: false`** — skip the `preAction` hook, if you

@@ -14,6 +14,8 @@ import { dirname } from 'node:path'
  */
 export const AttrCommandName = 'cli.command.name'
 export const AttrExitCode = 'cli.command.exit_code'
+/** Every tier. `success` or `failure`, only when the CLI declares it; see `CommandOutcome`. */
+export const AttrOutcome = 'cli.command.outcome'
 export const AttrDurationMs = 'cli.command.duration_ms'
 /** `Tier.Basic`+. Peak resident set size of the process, in bytes. */
 export const AttrPeakRssBytes = 'cli.process.peak_rss_bytes'

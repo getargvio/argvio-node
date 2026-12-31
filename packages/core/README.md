@@ -233,6 +233,23 @@ The outcome is `ok`, `client_error` (4xx), `server_error` (5xx) or `canceled`
 (the client went away). At `Tier.Basic`+ each data point carries the install
 ID, so the server can count the installs using each operation.
 
+## Outcome of a command
+
+A non-zero exit code counts as a failure by default. A scanner or a linter
+also exits non-zero to say it found something, often with the same code as
+when it breaks, so each CLI can decide with the `outcome` option of the yargs
+and commander packages:
+
+```ts
+instrumentCommander(program, client, {
+  outcome: ({ error }) => (error instanceof FindingsError ? CommandOutcome.Success : undefined), // the exit code decides
+})
+```
+
+A run declared a success records no error and doesn't count in the error rate.
+Its exit code is still reported. Without those packages, set `outcome` in
+`recordCommand`.
+
 ## Steps of a command
 
 A command that does several distinct things (the checks of a scan, the phases
