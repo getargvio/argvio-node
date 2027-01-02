@@ -127,12 +127,57 @@ instrumentCommander(program, client, {
 - **`outcome({ commandPath, exitCode, error })`** decides whether a run failed,
   for a CLI whose non-zero exit codes are not all failures (a scanner that
   found something). Return `CommandOutcome.Success`, `CommandOutcome.Failure`,
-  or `undefined` to leave it to the exit code. A success records no error; the
-  exit code is reported either way.
+  or `undefined` to leave it to the verdicts, then the exit code. A success
+  records no error; the exit code is reported either way. Most commands need no
+  function: see [Verdicts and exit codes](#verdicts-and-exit-codes).
+- **`exitCode({ commandPath, error })`** gives the exit code of a thrown error.
+- **`commandEnd(commandPath)`** runs right before a command is recorded.
 - **`captureHelp: false`** — skip the `outputHelp` wrapping, if you have
   your own help instrumentation you don't want touched.
 - **`captureInvocation: false`** — skip the `preAction` hook, if you
   want to call `client.recordCommandInvocation` yourself.
+
+## Verdicts and exit codes
+
+A scanner or a linter also exits non-zero when it works. Mark the exit codes
+that state a result, or throw a `VerdictError` (or an error whose `cause` is
+one):
+
+```ts
+import { VerdictError } from '@getargvio/argvio'
+import { markVerdict } from '@getargvio/commander'
+
+markVerdict(scanCommand, 1) // returning with process.exitCode = 1 is a success
+
+throw new VerdictError('the token does not match')
+```
+
+A thrown error is recorded with exit code 1. A CLI that exits with another one
+for some errors says which with `exitCode`; it still exits by itself:
+
+```ts
+instrumentCommander(program, client, {
+  exitCode: ({ error }) => (error instanceof UnreachableError ? 2 : 1),
+})
+```
+
+A command that returns normally is recorded with `process.exitCode`, if the run
+set it, and 0 otherwise. A non-zero one is a failure unless it is a verdict.
+
+When a step is only complete once the command is over, such as a check run on
+several targets, record it from `commandEnd`, which runs right before the
+command is recorded, however it ends:
+
+```ts
+instrumentCommander(program, client, {
+  commandEnd: () => {
+    for (const step of gathered.splice(0)) client.recordStep(step)
+  },
+})
+```
+
+An action that runs another command with `parseAsync`, on the program or on
+that command, is recorded once, as the command it ran.
 
 ## Worked example
 

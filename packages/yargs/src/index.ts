@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import type { Argv, Arguments } from 'yargs'
 
 import type { Client, ClientOptions, Service, ServiceOptions } from '@getargvio/argvio'
@@ -6,11 +8,14 @@ import {
   createClient,
   decideOutcome,
   ErrorCategory,
+  errorExitCode,
   nearestCommand,
+  processExitCode,
+  runCommandEnd,
   StopReason,
   stopReasonFor,
 } from '@getargvio/argvio'
-import type { CommandCandidate, OutcomeFunction } from '@getargvio/argvio'
+import type { CommandCandidate, ExitCodeFunction, OutcomeFunction } from '@getargvio/argvio'
 import type { ErrorCategory as ErrorCategoryType, ErrorClassification } from '@getargvio/argvio'
 
 const INVOCATION_MARKER = Symbol('argvio.recordedInvocation')
@@ -31,10 +36,32 @@ export interface YargsHookOptions {
    * not all failures: return `CommandOutcome.Success` when the thrown error
    * only says the command found something. A run declared a success records
    * no error; its exit code is still reported. By default, and when this
-   * returns undefined, any non-zero exit code is a failure. Not called for
-   * `services`.
+   * returns undefined, `verdicts` and `VerdictError` decide, then any
+   * non-zero exit code is a failure. Not called for `services`.
    */
   outcome?: OutcomeFunction
+  /**
+   * The exit codes that state a result, such as findings or a failed
+   * assertion, rather than a failure, by command path: `{ scan: [1] }`,
+   * `{ 'db check': [1, 3] }`, and `''` for the default command. A scanner or a
+   * linter also exits non-zero when it works. They apply to a run that returns
+   * normally with `process.exitCode` set; for one that throws, throw a
+   * `VerdictError`.
+   */
+  verdicts?: Readonly<Record<string, readonly number[]>>
+  /**
+   * The exit code of an error a command throws or rejects with, for a CLI that
+   * does not exit with 1 for all of them. It only says what is recorded: your
+   * code still exits by itself. Without it, and when it returns undefined or
+   * 0, the recorded code is 1.
+   */
+  exitCode?: ExitCodeFunction
+  /**
+   * Called right before a command is recorded, however it ends, for what can
+   * only be recorded once it is over, such as steps gathered over several
+   * passes. Not called for `services`.
+   */
+  commandEnd?: (commandPath: string) => void
   /** Skip the best-effort help-flag capture (see docs/yargs-integration.md for why it's best-effort). */
   captureHelp?: boolean
   /** Skip the `middleware`-based command-invocation capture. */
@@ -67,6 +94,14 @@ export interface YargsHookOptions {
   services?: readonly string[]
   /** Options for every service run started for `services`. */
   serviceOptions?: ServiceOptions
+}
+
+/** `"serve"`, `"db watch"` and `"db.watch"` all name the same command. */
+function commandKey(path: string): string {
+  return path
+    .split(/[\s.]+/)
+    .filter(Boolean)
+    .join('.')
 }
 
 function extractFlagNames(rawArgs: readonly string[]): string[] {
@@ -168,7 +203,7 @@ const UNKNOWN_COMMAND_MESSAGE = /^(?:Unknown commands?: |Did you mean )/
 /** The part of yargs' internals this package reads to find the registered commands. */
 interface YargsInternals {
   getInternalMethods?: () => {
-    getContext: () => { commands: readonly string[] }
+    getContext: () => { commands: readonly string[]; fullCommands?: readonly string[] }
     getCommandInstance: () => {
       getCommandHandlers: () => Record<string, { description?: unknown }>
       aliasMap: Record<string, string>
@@ -204,6 +239,20 @@ function registeredCommands(
     candidates.push({ token: alias, name: nameOf(command) })
   }
   return { resolved, keys: Object.keys(handlers).concat(Object.keys(aliasMap)), candidates }
+}
+
+/**
+ * The key of the command yargs is running, by the names its commands were
+ * declared with rather than the aliases the user may have typed.
+ */
+function declaredKey(yargsInstance: Argv): string {
+  try {
+    const context = (yargsInstance as unknown as YargsInternals).getInternalMethods?.().getContext()
+    const declared = context?.fullCommands?.map((command) => command.split(' ')[0] ?? command)
+    return commandKey((declared ?? context?.commands ?? []).join(' '))
+  } catch {
+    return ''
+  }
 }
 
 /**
@@ -248,6 +297,8 @@ type ParseFn = Argv['parseAsync']
  *   exit code, latency) and its errors, are captured by wrapping
  *   `parseAsync`/`parse` — the one place guaranteed to run exactly once
  *   per invocation, regardless of success or failure.
+ * - A `parseAsync` called while one is running is part of that run, which is
+ *   recorded once, as the command the user ran.
  * - A command that does not exist (`strictCommands()` or
  *   `recommendCommands()`) is reported with `Client.recordUnknownCommand`
  *   instead of as a failed command: it carries only the nearest registered
@@ -280,15 +331,14 @@ export function instrumentYargs(
   let lastDefaultFlagNames: string[] = []
   let rawArgs: readonly string[] = []
   let unknownCommandReported = false
-  const services = new Set(
-    (options.services ?? []).map((p) =>
-      p
-        .split(/[\s.]+/)
-        .filter(Boolean)
-        .join('.'),
-    ),
+  const services = new Set((options.services ?? []).map(commandKey))
+  const verdicts = new Map(
+    Object.entries(options.verdicts ?? {}).map(([path, codes]) => [commandKey(path), codes]),
   )
   let service: Service | undefined
+  let lastCommandKey = ''
+  let invoked = false
+  const running = new AsyncLocalStorage<{ done: boolean }>()
 
   const resolvedCommands = (): readonly string[] => {
     try {
@@ -323,6 +373,8 @@ export function instrumentYargs(
       const marker = argv as unknown as Record<symbol, boolean>
       if (marker[INVOCATION_MARKER]) return
       marker[INVOCATION_MARKER] = true
+      // The arguments of a parse made by a command are not another invocation.
+      if (invoked && running.getStore()) return
 
       // A command that doesn't exist is not an invocation: it is reported
       // once yargs has failed (below), and its words never become a name.
@@ -330,7 +382,14 @@ export function instrumentYargs(
 
       lastCommandPath = commandPathFrom(argv, resolvedCommands())
       lastDefaultFlagNames = defaultFlagNames(yargsInstance, rawArgs)
+      invoked = true
       client.recordCommandInvocation(lastCommandPath, extractFlagNames(rawArgs))
+    }, true)
+  }
+
+  if (verdicts.size > 0) {
+    yargsInstance.middleware(() => {
+      if (!lastCommandKey) lastCommandKey = declaredKey(yargsInstance)
     }, true)
   }
 
@@ -369,11 +428,14 @@ export function instrumentYargs(
   })
 
   const wrapParse = (original: ParseFn): ParseFn => {
-    return function wrapped(this: Argv, ...args: Parameters<ParseFn>) {
+    const parseAndRecord = function (this: Argv, ...args: Parameters<ParseFn>) {
       const maybeArgs = args[0]
       rawArgs = Array.isArray(maybeArgs) ? maybeArgs.map(String) : process.argv.slice(2)
       unknownCommandReported = false
       service = undefined
+      lastCommandKey = ''
+      invoked = false
+      const exitCodeBefore = process.exitCode
       client.recordSessionStart()
 
       const helpRequested = helpFlags.some((flag) => rawArgs.includes(flag))
@@ -385,11 +447,12 @@ export function instrumentYargs(
       // Returns whether the run was declared a success.
       const recordCommand = (exitCode: number, error?: Error): boolean => {
         if (helpRequested || unknownCommandReported) return false
-        const outcome = decideOutcome(options.outcome, {
-          commandPath: lastCommandPath,
-          exitCode,
-          ...(error && { error }),
-        })
+        runCommandEnd(options.commandEnd, lastCommandPath)
+        const outcome = decideOutcome(
+          options.outcome,
+          { commandPath: lastCommandPath, exitCode, ...(error && { error }) },
+          verdicts.get(lastCommandKey),
+        )
         client.recordCommand({
           path: lastCommandPath,
           flagNames: extractFlagNames(rawArgs),
@@ -419,27 +482,46 @@ export function instrumentYargs(
           if (service) {
             await service.stop(StopReason.Shutdown, 0)
           } else {
-            recordCommand(0)
+            const exitCode = processExitCode(exitCodeBefore)
+            const success = recordCommand(exitCode)
+            if (!success && exitCode !== 0 && !helpRequested && !unknownCommandReported) {
+              client.recordError(lastCommandPath, ErrorCategory.Unknown)
+            }
           }
           return result
         })
         .catch(async (err: unknown) => {
+          const error = err instanceof Error ? err : new Error(String(err))
+          const exitCode = (): number =>
+            errorExitCode(options.exitCode, { commandPath: lastCommandPath, error })
           if (service) {
             const reason = stopReasonFor(err)
-            await service.stop(reason, 1)
+            const failed = reason === StopReason.Error
+            await service.stop(reason, failed ? exitCode() : 1)
             // An aborted service stopped as asked; only a real failure is an error.
-            if (reason !== StopReason.Error) throw err
-          } else {
-            const error = err instanceof Error ? err : new Error(String(err))
-            if (recordCommand(1, error)) throw err
+            if (!failed) throw err
+          } else if (recordCommand(exitCode(), error)) {
+            throw err
           }
           if (unknownCommandReported) throw err
-          const classified = classify(err instanceof Error ? err : new Error(String(err)))
+          const classified = classify(error)
           const { category, reason } =
             typeof classified === 'string' ? { category: classified } : classified
           client.recordError(lastCommandPath, category, reason)
           throw err
         })
+    }
+    return function wrapped(this: Argv, ...args: Parameters<ParseFn>) {
+      // Called from a command: the run already under way records it.
+      if (running.getStore()?.done === false) {
+        return (original as (...a: unknown[]) => Promise<unknown>).apply(this, args)
+      }
+      const run = { done: false }
+      return running.run(run, () =>
+        (parseAndRecord as (...a: unknown[]) => Promise<unknown>).apply(this, args).finally(() => {
+          run.done = true
+        }),
+      )
     } as ParseFn
   }
 

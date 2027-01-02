@@ -49,8 +49,16 @@ export {
   MAX_STEPS,
 } from './step.js'
 export type { Step } from './step.js'
-export { CommandOutcome, decideOutcome } from './outcome.js'
-export type { CommandExit, OutcomeFunction } from './outcome.js'
+export {
+  CommandOutcome,
+  decideOutcome,
+  errorExitCode,
+  isVerdict,
+  processExitCode,
+  runCommandEnd,
+  VerdictError,
+} from './outcome.js'
+export type { CommandExit, ExitCodeFunction, OutcomeFunction } from './outcome.js'
 export { httpHandler, expressMiddleware, fastifyPlugin } from './http.js'
 export type {
   CommandResult,
