@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.0](https://github.com/getargvio/argvio-node/compare/yargs-v0.7.0...yargs-v0.8.0) (2027-01-02)
+
+
+### Features
+
+* record verdicts, real exit codes and delegated commands once ([f8faa97](https://github.com/getargvio/argvio-node/commit/f8faa97e56b64e6ba6aff5abe992c402de93247b))
+* record verdicts, real exit codes and delegated commands once ([281ed1d](https://github.com/getargvio/argvio-node/commit/281ed1d1331501b23ad89277ef7d9862e7c5c3b3))
+
 ## [0.7.0](https://github.com/getargvio/argvio-node/compare/yargs-v0.6.0...yargs-v0.7.0) (2026-12-31)
 
 
