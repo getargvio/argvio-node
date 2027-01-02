@@ -158,8 +158,13 @@ instrumentYargs(yargsInstance, client, {
 `outcome({ commandPath, exitCode, error })` — decides whether a run failed,
 for a CLI whose non-zero exit codes are not all failures (a scanner that
 found something). Return `CommandOutcome.Success`, `CommandOutcome.Failure`,
-or `undefined` to leave it to the exit code. A success records no error; the
-exit code is reported either way.
+or `undefined` to leave it to the verdicts, then the exit code. A success
+records no error; the exit code is reported either way. Most commands need no
+function: see [Verdicts and exit codes](#verdicts-and-exit-codes).
+
+`exitCode({ commandPath, error })` — gives the exit code of a thrown error.
+
+`commandEnd(commandPath)` — runs right before a command is recorded.
 
 `classify(err)` — maps a caught error to an `ErrorCategory`, or
 to `{ category, reason }` to also report a fixed-vocabulary reason
@@ -171,6 +176,49 @@ with no reason. This package deliberately doesn't try to guess either
 from an error's message or type; only your own error handling knows
 which of your errors are user mistakes vs. network failures vs.
 internal bugs.
+
+## Verdicts and exit codes
+
+A scanner or a linter also exits non-zero when it works. List the exit codes
+that state a result by command path (`''` for the default command), or throw a
+`VerdictError` (or an error whose `cause` is one):
+
+```ts
+import { VerdictError } from '@getargvio/argvio'
+
+instrumentYargs(yargsInstance, client, {
+  verdicts: { scan: [1] }, // returning with process.exitCode = 1 is a success
+})
+
+throw new VerdictError('the token does not match')
+```
+
+A thrown error is recorded with exit code 1. A CLI that exits with another one
+for some errors says which with `exitCode`; it still exits by itself:
+
+```ts
+instrumentYargs(yargsInstance, client, {
+  exitCode: ({ error }) => (error instanceof UnreachableError ? 2 : 1),
+})
+```
+
+A command that returns normally is recorded with `process.exitCode`, if the run
+set it, and 0 otherwise. A non-zero one is a failure unless it is a verdict.
+
+When a step is only complete once the command is over, such as a check run on
+several targets, record it from `commandEnd`, which runs right before the
+command is recorded, however it ends:
+
+```ts
+instrumentYargs(yargsInstance, client, {
+  commandEnd: () => {
+    for (const step of gathered.splice(0)) client.recordStep(step)
+  },
+})
+```
+
+A `parseAsync` made by a command is part of the run under way, which is
+recorded once, as the command the user ran.
 
 ## Worked example
 

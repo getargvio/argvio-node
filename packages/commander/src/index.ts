@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import { CommanderError } from 'commander'
 import type { Command } from 'commander'
 
@@ -7,11 +9,14 @@ import {
   createClient,
   decideOutcome,
   ErrorCategory,
+  errorExitCode,
   nearestCommand,
+  processExitCode,
+  runCommandEnd,
   StopReason,
   stopReasonFor,
 } from '@getargvio/argvio'
-import type { CommandCandidate, OutcomeFunction } from '@getargvio/argvio'
+import type { CommandCandidate, ExitCodeFunction, OutcomeFunction } from '@getargvio/argvio'
 import type { ErrorCategory as ErrorCategoryType, ErrorClassification } from '@getargvio/argvio'
 
 /** Configures {@link instrumentCommander}. */
@@ -30,10 +35,23 @@ export interface CommanderHookOptions {
    * not all failures: return `CommandOutcome.Success` when the thrown error
    * only says the command found something. A run declared a success records
    * no error; its exit code is still reported. By default, and when this
-   * returns undefined, any non-zero exit code is a failure. Not called for
-   * `services`.
+   * returns undefined, {@link markVerdict} and `VerdictError` decide, then
+   * any non-zero exit code is a failure. Not called for `services`.
    */
   outcome?: OutcomeFunction
+  /**
+   * The exit code of an error a command throws or rejects with, for a CLI that
+   * does not exit with 1 for all of them. It only says what is recorded: your
+   * code still exits by itself. Without it, and when it returns undefined or
+   * 0, the recorded code is 1.
+   */
+  exitCode?: ExitCodeFunction
+  /**
+   * Called right before a command is recorded, however it ends, for what can
+   * only be recorded once it is over, such as steps gathered over several
+   * passes. Not called for `services`.
+   */
+  commandEnd?: (commandPath: string) => void
   /** Skip the `outputHelp` wrapping. */
   captureHelp?: boolean
   /** Skip the `preAction` hook-based command-invocation capture. */
@@ -50,6 +68,34 @@ export interface CommanderHookOptions {
   services?: readonly string[]
   /** Options for every service run started for `services`. */
   serviceOptions?: ServiceOptions
+}
+
+const verdicts = new WeakMap<Command, readonly number[]>()
+
+/**
+ * Says that `command` ending with one of `codes` states a result, such as
+ * findings or a failed assertion, rather than a failure: a scanner or a linter
+ * also exits non-zero when it works. It applies to a run that returns normally
+ * with `process.exitCode` set; for one that throws, throw a `VerdictError`.
+ * Can be called before or after {@link instrumentCommander}.
+ *
+ *     markVerdict(scanCommand, 1)
+ */
+export function markVerdict(command: Command, ...codes: number[]): void {
+  if (typeof command !== 'object' || command === null || codes.length === 0) return
+  verdicts.set(command, codes)
+}
+
+/** What is known of one run, shared with the ones it delegates to, so it is recorded once. */
+interface Execution {
+  command: Command | undefined
+  path: string
+  flagNames: string[]
+  defaultFlagNames: string[]
+  /** Its invocation was recorded. */
+  invoked: boolean
+  service: Service | undefined
+  done: boolean
 }
 
 /** `"serve"`, `"db watch"` and `"db.watch"` all name the same command. */
@@ -206,6 +252,8 @@ function recordUnknownCommand(program: Command, client: Client): void {
  *   `--version` control-flow exits (see {@link isControlFlowExit}).
  * - Help usage is captured by wrapping the public, chainable
  *   `outputHelp` method.
+ * - An action that runs another command through `parseAsync` is recorded
+ *   once, as the command it ran.
  * - A command that does not exist (commander's `commander.unknownCommand`
  *   error) is reported with `Client.recordUnknownCommand` instead of as a
  *   failed command: it carries only the nearest registered command, never
@@ -228,58 +276,70 @@ export function instrumentCommander(
 
   program.exitOverride()
 
-  let lastCommandPath = program.name()
-  let lastFlagNames: string[] = []
-  let lastDefaultFlagNames: string[] = []
+  const newExecution = (): Execution => ({
+    command: undefined,
+    path: program.name(),
+    flagNames: [],
+    defaultFlagNames: [],
+    invoked: false,
+    service: undefined,
+    done: false,
+  })
+  const executions = new AsyncLocalStorage<Execution>()
+  // For the hooks fired by a parse this package doesn't wrap, such as `parse`.
+  const unwrapped = newExecution()
+  const current = (): Execution => executions.getStore() ?? unwrapped
   const services = new Set((options.services ?? []).map(serviceKey).filter(Boolean))
-  // The preAction hook sets it while parseAsync is awaited, which
-  // control-flow narrowing can't see: read it through startedService().
-  let service: Service | undefined
-  const startedService = (): Service | undefined => service
 
   if (services.size > 0) {
     program.hook('preAction', (_thisCommand, actionCommand) => {
       const path = commandPath(actionCommand)
+      const execution = current()
       if (isServicePath(path, services)) {
-        service = client.startService(path, options.serviceOptions)
+        execution.service = client.startService(path, options.serviceOptions)
       }
     })
   }
 
-  if (captureInvocation) {
-    program.hook('preAction', (_thisCommand, actionCommand) => {
-      lastCommandPath = commandPath(actionCommand)
-      const { changed, defaults } = optionNames(actionCommand)
-      lastFlagNames = changed
-      lastDefaultFlagNames = defaults
-      client.recordCommandInvocation(lastCommandPath, lastFlagNames)
-    })
-  }
+  program.hook('preAction', (_thisCommand, actionCommand) => {
+    const execution = current()
+    execution.command = actionCommand
+    if (!captureInvocation) return
+    execution.path = commandPath(actionCommand)
+    const { changed, defaults } = optionNames(actionCommand)
+    execution.flagNames = changed
+    execution.defaultFlagNames = defaults
+    // A command run by another one's action is the same invocation.
+    if (execution.invoked && execution !== unwrapped) return
+    execution.invoked = true
+    client.recordCommandInvocation(execution.path, changed)
+  })
 
   if (captureHelp) {
     const originalOutputHelp = program.outputHelp.bind(program)
     program.outputHelp = ((...args: Parameters<Command['outputHelp']>) => {
-      client.recordHelpFlagUsage(lastCommandPath)
+      client.recordHelpFlagUsage(current().path)
       return originalOutputHelp(...args)
     }) as Command['outputHelp']
   }
 
   const originalParseAsync = program.parseAsync.bind(program)
-  program.parseAsync = (async (...args: Parameters<Command['parseAsync']>) => {
+  const record = async (execution: Execution, ...args: Parameters<Command['parseAsync']>) => {
     const start = Date.now()
+    const exitCodeBefore = process.exitCode
     client.recordSessionStart()
-    service = undefined
     // Returns whether the run was declared a success.
     const recordCommand = (exitCode: number, error?: Error): boolean => {
-      const outcome = decideOutcome(options.outcome, {
-        commandPath: lastCommandPath,
-        exitCode,
-        ...(error && { error }),
-      })
+      runCommandEnd(options.commandEnd, execution.path)
+      const outcome = decideOutcome(
+        options.outcome,
+        { commandPath: execution.path, exitCode, ...(error && { error }) },
+        execution.command && verdicts.get(execution.command),
+      )
       client.recordCommand({
-        path: lastCommandPath,
-        flagNames: lastFlagNames,
-        defaultFlagNames: lastDefaultFlagNames,
+        path: execution.path,
+        flagNames: execution.flagNames,
+        defaultFlagNames: execution.defaultFlagNames,
         startMs: start,
         durationMs: Date.now() - start,
         exitCode,
@@ -287,28 +347,33 @@ export function instrumentCommander(
       })
       return outcome === CommandOutcome.Success
     }
+    const recordError = (error: Error): void => {
+      const classified = classify(error)
+      const { category, reason } =
+        typeof classified === 'string' ? { category: classified } : classified
+      client.recordError(execution.path, category, reason)
+    }
     try {
       const result = await originalParseAsync(...args)
-      const started = startedService()
-      if (started) {
-        await started.stop(StopReason.Shutdown, 0)
+      if (execution.service) {
+        await execution.service.stop(StopReason.Shutdown, 0)
       } else {
-        recordCommand(0)
+        const exitCode = processExitCode(exitCodeBefore)
+        if (!recordCommand(exitCode) && exitCode !== 0) {
+          client.recordError(execution.path, ErrorCategory.Unknown)
+        }
       }
       return result
     } catch (err) {
-      const started = startedService()
-      if (started) {
+      const error = err instanceof Error ? err : new Error(String(err))
+      const exitCode = (): number =>
+        errorExitCode(options.exitCode, { commandPath: execution.path, error })
+      if (execution.service) {
         const reason = stopReasonFor(err)
-        await started.stop(reason, 1)
+        const failed = reason === StopReason.Error
+        await execution.service.stop(reason, failed ? exitCode() : 1)
         // An aborted service stopped as asked; only a real failure is an error.
-        if (reason === StopReason.Error) {
-          const error = err instanceof Error ? err : new Error(String(err))
-          const classified = classify(error)
-          const { category, reason: why } =
-            typeof classified === 'string' ? { category: classified } : classified
-          client.recordError(lastCommandPath, category, why)
-        }
+        if (failed) recordError(error)
         throw err
       }
       // --help/--version aren't command runs, same as in the cobra integration.
@@ -316,15 +381,25 @@ export function instrumentCommander(
         // A failed lookup is an attempt, not an invocation or an error.
         recordUnknownCommand(program, client)
       } else if (!isControlFlowExit(err)) {
-        const error = err instanceof Error ? err : new Error(String(err))
-        if (recordCommand(1, error)) throw err
-        const classified = classify(error)
-        const { category, reason } =
-          typeof classified === 'string' ? { category: classified } : classified
-        client.recordError(lastCommandPath, category, reason)
+        if (!recordCommand(exitCode(), error)) recordError(error)
       }
       throw err
     }
+  }
+
+  program.parseAsync = (async (...args: Parameters<Command['parseAsync']>) => {
+    // Called from an action: the run already under way records it. A service
+    // outlives its commands, which are then runs of their own.
+    const outer = executions.getStore()
+    if (outer && !outer.done && !outer.service) return originalParseAsync(...args)
+    const execution = newExecution()
+    return executions.run(execution, async () => {
+      try {
+        return await record(execution, ...args)
+      } finally {
+        execution.done = true
+      }
+    })
   }) as Command['parseAsync']
 
   return program
